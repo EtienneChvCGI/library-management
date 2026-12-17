@@ -177,6 +177,73 @@ class LibrarianTest {
         assertEquals(new BigDecimal("2.00"), claire.getCollectedFines());
     }
 
+    // ---- edge cases not covered above ----
+
+    @Test
+    void addCopyToABookWithTheSameIsbnButNotInTheCatalogueThrows() {
+        Book twin = TestBooks.book("978-0134685991", "Effective Java", "Joshua Bloch", 2018);
+
+        assertThrows(IllegalArgumentException.class, () -> claire.addCopy(twin));
+        assertEquals(1, twin.getCopies().size());
+        assertEquals(1, effectiveJava.getCopies().size());
+    }
+
+    @Test
+    void addedCopyGoesOnlyToTheOldestWaitingMember() {
+        library.borrow("978-0134685991", "M1");
+        Member sam = new StudentMember("M2", "Sam", "sam@univ.fr", "Université de Nantes");
+        Member paul = new PremiumMember("M3", "Paul", "paul@example.com", LocalDate.of(2027, 12, 31));
+        library.registerMember(sam);
+        library.registerMember(paul);
+        Reservation samsReservation = library.reserve("978-0134685991", "M2");
+        Reservation paulsReservation = library.reserve("978-0134685991", "M3");
+
+        BookCopy copy = claire.addCopy(effectiveJava);
+
+        assertSame(copy, samsReservation.getFulfilledBy().orElseThrow());
+        assertTrue(paulsReservation.isActive());
+        assertEquals(1, notifier.sent.size());
+    }
+
+    @Test
+    void removedCopyIsNoLongerKnownToTheLibrary() {
+        BookCopy extra = claire.addCopy(effectiveJava);
+
+        claire.removeCopy(extra.getCopyId());
+
+        assertThrows(IllegalArgumentException.class, () -> claire.removeCopy(extra.getCopyId()));
+        assertThrows(IllegalArgumentException.class, () -> library.giveBack(extra.getCopyId()));
+    }
+
+    @Test
+    void removingTheLastCopyMakesTheBookUnborrowable() {
+        claire.removeCopy("978-0134685991-1");
+
+        assertTrue(effectiveJava.getCopies().isEmpty());
+        assertThrows(IllegalStateException.class, () -> library.borrow("978-0134685991", "M1"));
+    }
+
+    @Test
+    void newLibrarianHasCollectedZeroWithTwoDecimals() {
+        assertEquals(new BigDecimal("0.00"), claire.getCollectedFines());
+    }
+
+    /**
+     * The generated id must be unique across the library, not only within the book: otherwise a copy
+     * of another book named {@code <isbn>-<n>} would make both copies unreachable ("Several copies").
+     */
+    @Test
+    void generatedCopyIdIsUniqueAcrossTheLibrary() {
+        Book cleanCode = TestBooks.book("978-0132350884", "Clean Code", "Robert C. Martin", 2008);
+        cleanCode.addCopy("978-0134685991-2");                          // manual id that looks generated
+        library.addBook(cleanCode);
+
+        BookCopy copy = claire.addCopy(effectiveJava);
+
+        assertNotEquals("978-0134685991-2", copy.getCopyId());
+        assertSame(copy, library.requireCopy(copy.getCopyId()));
+    }
+
     @Test
     void collectFineFromAnotherLibraryOrNullThrows() {
         Fine foreign = new Fine("F-X", new BigDecimal("3.00"));

@@ -6,6 +6,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
@@ -262,6 +263,46 @@ class MemberTest {
     @Test
     void borrowedBooksListIsUnmodifiable() {
         assertThrows(UnsupportedOperationException.class, () -> member.getBorrowedBooks().add(book));
+    }
+
+    // ---- unpaid fines ----
+
+    @Test
+    void memberWithoutLoanHasNoUnpaidFine() {
+        assertEquals(Money.ZERO, member.unpaidFines());
+    }
+
+    @Test
+    void unpaidFinesSumOnlyTheUnpaidFinesOfAllLoans() {
+        LocalDate start = LocalDate.of(2026, 1, 5);
+        LoanPolicy policy = LoanPolicy.standard();
+        FineCalculator calculator = new StandardFineCalculator();
+        Book other = TestBooks.book("978-0132350884", "Clean Code", "Robert C. Martin", 2008);
+        Book third = TestBooks.book("978-0321336781", "Java Puzzlers", "Joshua Bloch", 2005);
+        Loan oneDayLate = new Loan("L1", book.getCopies().get(0), member, start, policy);
+        Loan tenDaysLate = new Loan("L2", other.getCopies().get(0), member, start, policy);
+        Loan onTime = new Loan("L3", third.getCopies().get(0), member, start, policy);
+
+        oneDayLate.close(start.plusDays(15), calculator);    // 0.20
+        tenDaysLate.close(start.plusDays(24), calculator);   // 2.00
+        onTime.close(start.plusDays(14), calculator);        // no fine
+        assertEquals(new BigDecimal("2.20"), member.unpaidFines());
+
+        oneDayLate.getFine().orElseThrow().pay();
+        assertEquals(new BigDecimal("2.00"), member.unpaidFines());
+
+        tenDaysLate.getFine().orElseThrow().pay();
+        assertEquals(Money.ZERO, member.unpaidFines());
+    }
+
+    @Test
+    void removingOneCopyOfABookHeldTwiceKeepsTheOther() {
+        member.addBorrowedBook(book);
+        member.addBorrowedBook(book);
+
+        member.removeBorrowedBook(book);
+
+        assertEquals(List.of(book), member.getBorrowedBooks());
     }
 
     @Test

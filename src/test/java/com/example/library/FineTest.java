@@ -58,4 +58,17 @@ class FineTest {
     void invalidFineThrows(String id, BigDecimal amount) {
         assertThrows(IllegalArgumentException.class, () -> new Fine(id, amount));
     }
+
+    @Test
+    void zeroAmountIsAcceptedWithTwoDecimals() {
+        Fine fine = new Fine("F0", BigDecimal.ZERO);
+
+        assertEquals(new BigDecimal("0.00"), fine.getAmount());
+        assertFalse(fine.isPaid());
+    }
+
+    @Test
+    void blankIdThrows() {
+        assertThrows(IllegalArgumentException.class, () -> new Fine("   ", new BigDecimal("1.00")));
+    }
 }

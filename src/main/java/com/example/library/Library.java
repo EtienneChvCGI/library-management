@@ -241,6 +241,13 @@ public class Library {
         return loans.stream().anyMatch(loan -> loan.getFine().orElse(null) == fine);
     }
 
+    /** True if a copy of any book in the catalogue already has this id. */
+    boolean hasCopyId(String copyId) {
+        return books.values().stream()
+                .flatMap(book -> book.getCopies().stream())
+                .anyMatch(copy -> copy.getCopyId().equals(copyId));
+    }
+
     /**
      * @throws IllegalArgumentException if no copy, or more than one, has this id
      */

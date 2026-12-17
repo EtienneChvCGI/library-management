@@ -69,4 +69,30 @@ class StandardFineCalculatorTest {
     void invalidRateOrCapThrows(BigDecimal rate, BigDecimal cap) {
         assertThrows(IllegalArgumentException.class, () -> new StandardFineCalculator(rate, cap));
     }
+
+    // ---- edge cases not covered above ----
+
+    @Test
+    void hugeNumberOfDaysIsCappedWithoutOverflow() {
+        assertEquals(new BigDecimal("10.00"), calculator.compute(Long.MAX_VALUE));
+    }
+
+    @ParameterizedTest(name = "[{index}] rate {0}, cap {1}, {2} days -> {3}")
+    @CsvSource({
+            "0,    10.00, 100, 0.00",    // zero rate: never a fine
+            "0.20, 0,     100, 0.00",    // zero cap: never a fine
+            "0.20, 0.10,  1,   0.10",    // cap below the daily rate
+            "0.20, 9.999, 100, 10.00"    // cap itself is rounded to cents
+    })
+    void zeroOrTinyRateAndCapBoundaries(BigDecimal rate, BigDecimal cap, long daysLate, BigDecimal expected) {
+        assertEquals(expected, new StandardFineCalculator(rate, cap).compute(daysLate));
+    }
+
+    @Test
+    void rateKeepsItsFullPrecisionButCapIsRounded() {
+        StandardFineCalculator custom = new StandardFineCalculator(new BigDecimal("0.333"), new BigDecimal("9.999"));
+
+        assertEquals(new BigDecimal("0.333"), custom.getRatePerDay());
+        assertEquals(new BigDecimal("10.00"), custom.getCap());
+    }
 }

@@ -44,7 +44,7 @@ public class Librarian {
     public BookCopy addCopy(Book book) {
         library.requireInCatalogue(book);
         int n = book.getCopies().size() + 1;
-        while (copyIdTaken(book, book.getIsbn() + "-" + n)) {
+        while (library.hasCopyId(book.getIsbn() + "-" + n)) {
             n++;
         }
         BookCopy copy = book.addCopy(book.getIsbn() + "-" + n);
@@ -79,10 +79,6 @@ public class Librarian {
         }
         fine.pay();
         collectedFines = collectedFines.add(fine.getAmount());
-    }
-
-    private static boolean copyIdTaken(Book book, String copyId) {
-        return book.getCopies().stream().anyMatch(copy -> copy.getCopyId().equals(copyId));
     }
 
     @Override

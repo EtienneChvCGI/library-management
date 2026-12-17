@@ -93,4 +93,40 @@ class LoanPolicyTest {
     void canBorrowWithNullMemberThrows() {
         assertThrows(IllegalArgumentException.class, () -> LoanPolicy.standard().canBorrow(null));
     }
+
+    // ---- edge cases not covered above ----
+
+    @Test
+    void smallestValidPolicyIsAccepted() {
+        LoanPolicy policy = new LoanPolicy(1, 1, 0);
+
+        assertEquals(1, policy.getMaxLoans());
+        assertEquals(1, policy.getLoanDays());
+        assertEquals(0, policy.getMaxRenewals());
+        assertEquals(LocalDate.of(2026, 1, 6), policy.dueDate(LocalDate.of(2026, 1, 5)));
+    }
+
+    @Test
+    void canBorrowSwitchesExactlyAtTheLimit() {
+        Member regular = TestMembers.create(MembershipType.REGULAR);    // 3 books
+        Book book = TestBooks.book("978-0134685991", "Effective Java", "Joshua Bloch", 2018);
+        LoanPolicy policy = LoanPolicy.standard();
+
+        regular.addBorrowedBook(book);
+        regular.addBorrowedBook(book);
+        assertTrue(policy.canBorrow(regular));                          // 2 < 3
+
+        regular.addBorrowedBook(book);
+        assertFalse(policy.canBorrow(regular));                         // 3 == 3
+    }
+
+    @Test
+    void policyOfOneBookAppliesEvenToPremiumMembers() {
+        Member premium = TestMembers.create(MembershipType.PREMIUM);    // 10 books
+        LoanPolicy policy = new LoanPolicy(1, 14, 2);
+
+        assertTrue(policy.canBorrow(premium));
+        premium.addBorrowedBook(TestBooks.book("isbn", "Title", "Author", 2000));
+        assertFalse(policy.canBorrow(premium));
+    }
 }

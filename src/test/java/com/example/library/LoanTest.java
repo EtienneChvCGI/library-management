@@ -263,4 +263,86 @@ class LoanTest {
     void sendReminderWithNullNotifierThrows() {
         assertThrows(IllegalArgumentException.class, () -> loan.sendReminder(DUE, null));
     }
+
+    // ---- edge cases not covered above ----
+
+    @Test
+    void renewAfterTheOriginalDueDateButBeforeTheRenewedOneIsAllowed() {
+        loan.renew(DUE);                                   // due 2026-02-02
+
+        loan.renew(DUE.plusDays(5));                       // late for the first due date only
+
+        assertEquals(DUE.plusDays(28), loan.getDueDate());
+        assertEquals(2, loan.getRenewals());
+    }
+
+    @Test
+    void policyWithoutRenewalRefusesTheFirstOne() {
+        BookCopy other = TestBooks.book("978-0132350884", "Clean Code", "Robert C. Martin", 2008).getCopies().get(0);
+        Loan strict = new Loan("L2", other, alice, BORROWED_AT, new LoanPolicy(3, 14, 0));
+
+        assertThrows(IllegalStateException.class, () -> strict.renew(BORROWED_AT));
+        assertEquals(0, strict.getRenewals());
+        assertEquals(DUE, strict.getDueDate());
+    }
+
+    @Test
+    void nullDatesThrowAndLeaveTheLoanUnchanged() {
+        RecordingNotifier notifier = new RecordingNotifier();
+
+        assertThrows(IllegalArgumentException.class, () -> loan.isOverdue(null));
+        assertThrows(IllegalArgumentException.class, () -> loan.renew(null));
+        assertThrows(IllegalArgumentException.class, () -> loan.sendReminder(null, notifier));
+        assertEquals(DUE, loan.getDueDate());
+        assertEquals(0, loan.getRenewals());
+        assertTrue(notifier.sent.isEmpty());
+    }
+
+    @Test
+    void closeOnTheBorrowDateIsAllowed() {
+        loan.close(BORROWED_AT, calculator);
+
+        assertEquals(LoanStatus.RETURNED, loan.getStatus());
+        assertEquals(BORROWED_AT, loan.getReturnedAt());
+        assertTrue(loan.getFine().isEmpty());
+    }
+
+    @Test
+    void closeOnTheRenewedDueDateHasNoFine() {
+        loan.renew(DUE);
+
+        loan.close(DUE.plusDays(14), calculator);
+
+        assertTrue(loan.getFine().isEmpty());
+    }
+
+    @ParameterizedTest(name = "[{index}] returned {0} -> calculator gets {1} days late")
+    @CsvSource({
+            "2026-01-05, 0",    // early: negative difference is clamped to 0
+            "2026-01-19, 0",
+            "2026-01-20, 1",
+            "2026-02-18, 30"
+    })
+    void calculatorReceivesTheNumberOfDaysLateNeverNegative(LocalDate returnDate, long expectedDaysLate) {
+        long[] received = {-1};
+        FineCalculator recording = daysLate -> {
+            received[0] = daysLate;
+            return Money.ZERO;
+        };
+
+        loan.close(returnDate, recording);
+
+        assertEquals(expectedDaysLate, received[0]);
+    }
+
+    @Test
+    void lateReturnWithAZeroAmountCreatesNoFine() {
+        FineCalculator free = new StandardFineCalculator(BigDecimal.ZERO, new BigDecimal("10.00"));
+
+        loan.close(DUE.plusDays(30), free);
+
+        assertEquals(LoanStatus.RETURNED, loan.getStatus());
+        assertTrue(loan.getFine().isEmpty());
+        assertEquals(Money.ZERO, alice.unpaidFines());
+    }
 }

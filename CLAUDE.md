@@ -60,7 +60,7 @@ The code is being built step by step toward the class diagram in `src/docs/` (17
   - Copy ids must be unique across the library: `requireCopy` throws `IllegalArgumentException` if an id is unknown or ambiguous.
   - Query methods return unmodifiable lists.
 - `Librarian(id, name, library)` adds itself to the library's staff.
-  - `addCopy(book)` generates the id `<isbn>-<n>`. The book must be in the catalogue, and the new copy goes straight to a waiting reservation if there is one.
+  - `addCopy(book)` generates the id `<isbn>-<n>`, skipping any `n` already used by a copy anywhere in the library. The book must be in the catalogue, and the new copy goes straight to a waiting reservation if there is one.
   - `removeCopy(copyId)` only removes an `AVAILABLE` or `LOST` copy.
   - `collectFine(fine)` pays a fine of this library and adds it to `getCollectedFines()`.
 

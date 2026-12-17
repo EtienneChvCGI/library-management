@@ -13,6 +13,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
 import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -729,6 +731,250 @@ class LibraryTest {
 
             assertTrue(samsReservation.isActive());
             verifyNoInteractions(notifier);
+        }
+    }
+
+    // =====================================================================
+    // Edge cases that no other test covered (boundaries and ordering rules)
+    // =====================================================================
+
+    @Nested
+    class UncoveredEdgeCases {
+
+        @ParameterizedTest(name = "[{index}] isbn=<{0}>, member=<{1}>")
+        @CsvSource(value = {
+                "NULL,           M1",
+                "'   ',          M1",
+                "978-0134685991, NULL",
+                "978-0134685991, ''"
+        }, nullValues = "NULL")
+        void borrowWithNullOrBlankIdsThrows(String isbn, String memberId) {
+            assertThrows(IllegalArgumentException.class, () -> library.borrow(isbn, memberId));
+            assertTrue(library.getLoans().isEmpty());
+        }
+
+        @ParameterizedTest(name = "[{index}] copyId=<{0}>")
+        @CsvSource(value = {"NULL", "''", "'   '"}, nullValues = "NULL")
+        void giveBackAndRenewWithNullOrBlankCopyIdThrow(String copyId) {
+            library.borrow("978-0134685991", "M1");
+
+            assertThrows(IllegalArgumentException.class, () -> library.giveBack(copyId));
+            assertThrows(IllegalArgumentException.class, () -> library.renew(copyId));
+            assertEquals(1, library.getActiveLoans().size());
+        }
+
+        @Test
+        void returningABookFreesASlotUnderTheLoanLimit() {
+            library.borrow("978-0134685991", "M1");
+            library.borrow("978-0321336781", "M1");
+            library.borrow("978-0132350884", "M1");                         // Alice: 3/3
+            assertThrows(IllegalStateException.class, () -> library.borrow("978-2070360024", "M1"));
+
+            library.giveBack(copyIdOf(cleanCode));
+
+            assertNotNull(library.borrow("978-2070360024", "M1"));
+            assertEquals(3, alice.getBorrowedBooks().size());
+        }
+
+        @Test
+        void bookWithoutAnyCopyCannotBeBorrowedButCanBeReserved() {
+            Book noCopy = new Book("978-0000000001", "Sans exemplaire", 2020,
+                    new Author("A0", "Anonyme", 1950), TestBooks.CATEGORY);
+            library.addBook(noCopy);
+
+            assertThrows(IllegalStateException.class, () -> library.borrow("978-0000000001", "M1"));
+            assertTrue(library.reserve("978-0000000001", "M1").isActive());
+        }
+
+        @Test
+        void bookWhoseOnlyCopyIsLostCannotBeBorrowed() {
+            effectiveJava.getCopies().get(0).markLost();
+
+            assertThrows(IllegalStateException.class, () -> library.borrow("978-0134685991", "M1"));
+            assertEquals(0, effectiveJava.availableCopies());
+        }
+
+        @Test
+        void copySetAsideIsUsedFirstEvenWhenAnotherCopyIsAvailable() {
+            BookCopy first = effectiveJava.getCopies().get(0);
+            BookCopy second = librarian.addCopy(effectiveJava);
+            library.borrow("978-0134685991", "M1");                         // first
+            library.borrow("978-0134685991", "M3");                         // second
+            library.reserve("978-0134685991", "M2");
+            library.giveBack(first.getCopyId());                            // set aside for Sam
+            library.giveBack(second.getCopyId());                           // nobody waiting: available
+
+            Loan samsLoan = library.borrow("978-0134685991", "M2");
+
+            assertSame(first, samsLoan.getCopy());
+            assertEquals(CopyStatus.AVAILABLE, second.getStatus());
+        }
+
+        @Test
+        void anotherMemberGetsTheFreeCopyAndNotTheOneSetAside() {
+            BookCopy first = effectiveJava.getCopies().get(0);
+            BookCopy second = librarian.addCopy(effectiveJava);
+            library.borrow("978-0134685991", "M1");
+            library.borrow("978-0134685991", "M3");
+            library.reserve("978-0134685991", "M2");
+            library.giveBack(first.getCopyId());
+            library.giveBack(second.getCopyId());
+
+            Loan paulsLoan = library.borrow("978-0134685991", "M3");
+
+            assertSame(second, paulsLoan.getCopy());
+            assertEquals(CopyStatus.RESERVED, first.getStatus());
+        }
+
+        @Test
+        void copySetAsideStaysReservedWhileTheMemberIsAtTheLoanLimit() {
+            library.borrow("978-0134685991", "M2");                         // Sam holds Effective Java
+            library.borrow("978-0321336781", "M1");
+            library.borrow("978-0132350884", "M1");
+            library.borrow("978-2070360024", "M1");                         // Alice: 3/3
+            library.reserve("978-0134685991", "M1");
+            library.giveBack(copyIdOf(effectiveJava));                      // set aside for Alice
+
+            assertThrows(IllegalStateException.class, () -> library.borrow("978-0134685991", "M1"));
+            assertEquals(CopyStatus.RESERVED, effectiveJava.getCopies().get(0).getStatus());
+            assertThrows(IllegalStateException.class, () -> library.borrow("978-0134685991", "M3"));
+
+            library.giveBack(copyIdOf(stranger));
+            Loan loan = library.borrow("978-0134685991", "M1");
+
+            assertSame(effectiveJava.getCopies().get(0), loan.getCopy());
+        }
+
+        @Test
+        void eachReturnedCopyServesTheNextWaitingReservation() {
+            Member zoe = new RegularMember("M4", "Zoé", "zoe@example.com");
+            library.registerMember(zoe);
+            BookCopy first = effectiveJava.getCopies().get(0);
+            BookCopy second = librarian.addCopy(effectiveJava);
+            library.borrow("978-0134685991", "M1");
+            library.borrow("978-0134685991", "M3");
+            Reservation samsReservation = library.reserve("978-0134685991", "M2");
+            Reservation zoesReservation = library.reserve("978-0134685991", "M4");
+
+            library.giveBack(first.getCopyId());
+            library.giveBack(second.getCopyId());
+
+            assertSame(first, samsReservation.getFulfilledBy().orElseThrow());
+            assertSame(second, zoesReservation.getFulfilledBy().orElseThrow());
+            verify(notifier).send(same(sam), contains(first.getCopyId()));
+            verify(notifier).send(same(zoe), contains(second.getCopyId()));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        @Test
+        void renewOnTheDueDateItselfIsAllowed() {
+            library.borrow("978-0134685991", "M1");
+            clock.setToday(DUE);
+
+            Loan loan = library.renew(copyIdOf(effectiveJava));
+
+            assertEquals(DUE.plusDays(14), loan.getDueDate());
+        }
+
+        @Test
+        void renewIsRefusedWhenThePolicyAllowsNoRenewal() {
+            Library noRenewal = new Library("Annexe", new LoanPolicy(10, 14, 0), new StandardFineCalculator(), notifier, clock);
+            noRenewal.addBook(TestBooks.book("isbn-0", "Title", "Author", 2000));
+            noRenewal.registerMember(alice);
+            Loan loan = noRenewal.borrow("isbn-0", "M1");
+
+            assertThrows(IllegalStateException.class, () -> noRenewal.renew("isbn-0-1"));
+            assertEquals(0, loan.getRenewals());
+            assertEquals(DUE, loan.getDueDate());
+        }
+
+        @Test
+        void sendRemindersCountsEveryOverdueOrSoonDueLoan() {
+            library.borrow("978-0134685991", "M1");                         // due day 14
+            clock.advanceDays(3);
+            library.borrow("978-0132350884", "M2");                         // due day 17
+            library.borrow("978-0321336781", "M3");
+            library.renew(copyIdOf(puzzlers));                              // due day 31
+            clock.setToday(DUE.plusDays(1));                                // day 15
+
+            assertEquals(2, library.sendReminders());
+
+            verify(notifier).send(same(alice), startsWith("Retard"));
+            verify(notifier).send(same(sam), startsWith("Rappel"));
+            verify(notifier, never()).send(same(paul), any());
+        }
+
+        @Test
+        void renewedLoanIsNotRemindedUntilItsNewDueDateApproaches() {
+            library.borrow("978-0134685991", "M1");
+            clock.advanceDays(12);                                          // reminder would be due
+            library.renew(copyIdOf(effectiveJava));                         // now due day 28
+
+            assertEquals(0, library.sendReminders());
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void todayUsesTheTimeZoneOfTheClock() {
+            Instant lateEvening = Instant.parse("2026-01-04T23:30:00Z");    // already Jan 5 in Paris
+            Clock paris = Clock.fixed(lateEvening, ZoneId.of("Europe/Paris"));
+            Clock utc = Clock.fixed(lateEvening, ZoneOffset.UTC);
+            FineCalculator calc = new StandardFineCalculator();
+
+            assertEquals(START, new Library("P", LoanPolicy.standard(), calc, notifier, paris).today());
+            assertEquals(START.minusDays(1), new Library("U", LoanPolicy.standard(), calc, notifier, utc).today());
+        }
+
+        @Test
+        void authorFilterIsAWholeNameAndCategoryFilterAWholeCode() {
+            assertTrue(library.search(SearchCriteria.any().withAuthor("Bloch")).isEmpty());
+            assertTrue(library.search(SearchCriteria.any().withCategory("INF")).isEmpty());
+            assertEquals(List.of(effectiveJava, puzzlers, cleanCode), library.search(SearchCriteria.any().withCategory("info")));
+        }
+
+        @Test
+        void titleFilterMatchesAnySubstring() {
+            assertEquals(List.of(effectiveJava), library.search(SearchCriteria.any().withTitle("FFECTIVE j")));
+            assertEquals(List.of(stranger), library.search(SearchCriteria.any().withTitle("l'étranger")));
+        }
+
+        @Test
+        void bookIsFoundByAnyOfItsAuthors() {
+            stranger.addAuthor(new Author("A10", "Neal Gafter", 1968));
+
+            assertEquals(List.of(stranger), library.search(SearchCriteria.any().withAuthor("NEAL GAFTER")));
+            assertEquals(List.of(stranger), library.search(SearchCriteria.any().withAuthor("albert camus")));
+        }
+
+        @Test
+        void bookWhoseOnlyCopyIsSetAsideIsNotAvailableInSearch() {
+            library.borrow("978-0134685991", "M1");
+            library.reserve("978-0134685991", "M2");
+            library.giveBack(copyIdOf(effectiveJava));
+
+            assertFalse(library.search(SearchCriteria.any().onlyAvailable()).contains(effectiveJava));
+        }
+
+        @Test
+        void searchCriteriaAreImmutableAndTheLastValueWins() {
+            SearchCriteria base = SearchCriteria.any();
+            SearchCriteria java = base.withTitle("java");
+            SearchCriteria clean = java.withTitle("clean");
+            SearchCriteria available = base.onlyAvailable();
+
+            assertNull(base.titleContains());
+            assertFalse(base.availableOnly());
+            assertTrue(available.availableOnly());
+            assertEquals("java", java.titleContains());
+            assertEquals(List.of(cleanCode), library.search(clean));
+        }
+
+        @Test
+        void searchResultAndActiveLoansAreUnmodifiable() {
+            library.borrow("978-0134685991", "M1");
+
+            assertThrows(UnsupportedOperationException.class, () -> library.search(SearchCriteria.any()).clear());
+            assertThrows(UnsupportedOperationException.class, () -> library.getActiveLoans().clear());
         }
     }
 }
