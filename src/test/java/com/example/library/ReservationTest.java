@@ -80,11 +80,16 @@ class ReservationTest {
     }
 
     @Test
-    void cancelFulfilledReservationThrows() {
+    void cancelReadyReservationSucceedsWithoutNotificationAndLeavesTheCopyReserved() {   // annulation CA15, R9, K17
         reservation.fulfill(copy, NOW);
+        int sentBefore = notifier.sent.size();
 
-        assertThrows(IllegalStateException.class, reservation::cancel);
+        reservation.cancel();
+
+        assertEquals(ReservationStatus.CANCELLED, reservation.getStatus());
+        assertFalse(reservation.isActive());
         assertEquals(CopyStatus.RESERVED, copy.getStatus());
+        assertEquals(sentBefore, notifier.sent.size());
     }
 
     // ---- fulfill ----
@@ -265,7 +270,7 @@ class ReservationTest {
                 "WAITING,   COLLECT, ISE",
                 "WAITING,   EXPIRE,  ISE",
                 "READY,     FULFILL, ISE",
-                "READY,     CANCEL,  ISE",
+                "READY,     CANCEL,  CANCELLED",     // annulation CA15
                 "READY,     COLLECT, COLLECTED",
                 "READY,     EXPIRE,  EXPIRED",
                 "COLLECTED, FULFILL, ISE",
@@ -382,13 +387,23 @@ class ReservationTest {
         }
 
         @Test
-        void cancelReadyReservationKeepsStatusAndCopy() {                           // C15, R13
+        void reservationCancelledWhileReadyKeepsItsHistory() {                      // annulation CA5, R7, CA15
             reservation.fulfill(copy, NOW);
 
-            assertThrows(IllegalStateException.class, reservation::cancel);
+            reservation.cancel();
 
-            assertEquals(ReservationStatus.READY, reservation.getStatus());
-            assertEquals(CopyStatus.RESERVED, copy.getStatus());
+            assertAll(
+                    () -> assertEquals(ReservationStatus.CANCELLED, reservation.getStatus()),
+                    () -> assertFalse(reservation.isActive()),
+                    () -> assertTrue(reservation.isFulfilled()),
+                    () -> assertSame(copy, reservation.getFulfilledBy().orElseThrow()),
+                    () -> assertEquals(NOW, reservation.getReadyAt().orElseThrow()),
+                    () -> assertEquals(DEADLINE, reservation.getPickupDeadline().orElseThrow()),
+                    () -> assertFalse(reservation.isExpiredAt(DEADLINE.plusYears(1))),
+                    () -> assertEquals(CopyStatus.RESERVED, copy.getStatus()),
+                    () -> assertEquals(1, notifier.sent.size()));
+            assertThrows(IllegalStateException.class, reservation::cancel);
+            assertEquals(ReservationStatus.CANCELLED, reservation.getStatus());
         }
     }
 }

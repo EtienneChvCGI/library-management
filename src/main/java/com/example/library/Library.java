@@ -123,6 +123,19 @@ public class Library {
         return Collections.unmodifiableList(reservations);
     }
 
+    /**
+     * Finds a reservation of this library by its id.
+     *
+     * @param reservationId the reservation id, for example {@code R1}
+     * @return the reservation, or empty if the id is null or unknown
+     */
+    public Optional<Reservation> findReservation(String reservationId) {
+        if (reservationId == null) {
+            return Optional.empty();
+        }
+        return reservations.stream().filter(r -> r.getId().equals(reservationId)).findFirst();
+    }
+
     /** Books matching every filter of the criteria, in catalogue order. */
     public List<Book> search(SearchCriteria criteria) {
         Validation.requireNonNull(criteria, "Search criteria");
@@ -259,12 +272,45 @@ public class Library {
     }
 
     /**
+     * Cancels a WAITING or READY reservation on behalf of its member. The member who cancels is not
+     * notified. Expired reservations are processed first (see {@link #expireReservations()}), after the
+     * argument checks. If a copy was set aside and is still RESERVED, it goes to the oldest WAITING
+     * reservation of the book (pickup deadline starting now, member notified), or becomes available.
+     * A copy that is no longer RESERVED (for example lost) is left unchanged.
+     *
+     * @param reservationId id of the reservation to cancel
+     * @param memberId      id of the member who holds the reservation
+     * @return the cancelled reservation
+     * @throws IllegalArgumentException if the reservation id is blank or unknown, the member is unknown,
+     *                                  or the reservation belongs to another member
+     * @throws IllegalStateException    if the reservation is COLLECTED, CANCELLED or EXPIRED
+     *                                  (including when it expired at the start of this call)
+     */
+    public Reservation cancelReservation(String reservationId, String memberId) {
+        Validation.requireText(reservationId, "Reservation id");
+        Reservation reservation = findReservation(reservationId)
+                .orElseThrow(() -> new IllegalArgumentException("No reservation found with id " + reservationId));
+        Member member = requireMember(memberId);
+        if (reservation.getMember() != member) {
+            throw new IllegalArgumentException("Reservation " + reservationId + " does not belong to member " + memberId);
+        }
+        expireReservations();
+        boolean wasReady = reservation.getStatus() == ReservationStatus.READY;
+        reservation.cancel();
+        if (wasReady) {
+            releaseSetAsideCopy(reservation, now());
+        }
+        return reservation;
+    }
+
+    /**
      * Expires every READY reservation whose pickup deadline is strictly before {@link #now()},
      * in creation order. Each member concerned is notified. A copy that is still set aside is released
      * and goes to the next WAITING reservation of its book, whose pickup deadline starts now; with nobody
      * waiting, it stays available. A copy that is no longer RESERVED (for example lost) is left unchanged.
      *
-     * <p>{@link #borrow}, {@link #reserve}, {@link #giveBack} and {@link #renew} call this method first.
+     * <p>{@link #borrow}, {@link #reserve}, {@link #giveBack}, {@link #renew} and
+     * {@link #cancelReservation} call this method first.
      *
      * @return the number of reservations that expired
      */
@@ -273,15 +319,24 @@ public class Library {
         List<Reservation> expired = reservations.stream().filter(r -> r.isExpiredAt(now)).toList();
         for (Reservation reservation : expired) {
             reservation.expire(now);
-            BookCopy copy = reservation.getFulfilledBy().orElseThrow();
-            boolean heldByAnother = reservations.stream()
-                    .anyMatch(r -> r.getStatus() == ReservationStatus.READY && r.getFulfilledBy().orElse(null) == copy);
-            if (copy.getStatus() == CopyStatus.RESERVED && !heldByAnother) {
-                copy.releaseReservation();
-                copyBecameAvailable(copy, now);
-            }
+            releaseSetAsideCopy(reservation, now);
         }
         return expired.size();
+    }
+
+    /**
+     * Releases the copy set aside for a reservation that has just ended (expired or cancelled while READY)
+     * and gives it to the oldest WAITING reservation of its book, as of {@code now}. Does nothing if the
+     * copy is no longer RESERVED (for example lost) or is held by another READY reservation.
+     */
+    private void releaseSetAsideCopy(Reservation reservation, LocalDateTime now) {
+        BookCopy copy = reservation.getFulfilledBy().orElseThrow();
+        boolean heldByAnother = reservations.stream()
+                .anyMatch(r -> r.getStatus() == ReservationStatus.READY && r.getFulfilledBy().orElse(null) == copy);
+        if (copy.getStatus() == CopyStatus.RESERVED && !heldByAnother) {
+            copy.releaseReservation();
+            copyBecameAvailable(copy, now);
+        }
     }
 
     // ---- used by Librarian ----

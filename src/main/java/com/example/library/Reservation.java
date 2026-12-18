@@ -12,7 +12,7 @@ import java.util.Optional;
  * ({@link #fulfill(BookCopy, LocalDateTime)}), it becomes {@link ReservationStatus#READY READY}: the copy is
  * RESERVED, the member is notified and must collect it within {@link #PICKUP_DELAY}. It then ends as
  * {@link ReservationStatus#COLLECTED COLLECTED} (borrowed) or {@link ReservationStatus#EXPIRED EXPIRED}.
- * A waiting reservation can also be {@link ReservationStatus#CANCELLED CANCELLED}.
+ * A waiting or ready reservation can also be {@link ReservationStatus#CANCELLED CANCELLED}.
  *
  * <p>The reservation never reads a clock: the current moment is always passed by the caller.
  */
@@ -79,7 +79,12 @@ public class Reservation {
         return status == ReservationStatus.WAITING;
     }
 
-    /** True once a copy has been set aside, even if it was later collected or the reservation expired. */
+    /**
+     * True once a copy has been set aside, even if it was later collected, the reservation expired,
+     * or it was cancelled while ready.
+     *
+     * @return true if a copy has ever been set aside for this reservation
+     */
     public boolean isFulfilled() {
         return fulfilledBy != null;
     }
@@ -92,7 +97,7 @@ public class Reservation {
     /**
      * Moment the copy was set aside for the member.
      *
-     * @return the moment, empty while the reservation is waiting or if it was cancelled
+     * @return the moment, empty while the reservation is waiting, or if it was cancelled while waiting
      */
     public Optional<LocalDateTime> getReadyAt() {
         return Optional.ofNullable(readyAt);
@@ -101,7 +106,7 @@ public class Reservation {
     /**
      * Last moment at which the member can collect the copy: {@code readyAt + PICKUP_DELAY}.
      *
-     * @return the deadline, empty while the reservation is waiting or if it was cancelled
+     * @return the deadline, empty while the reservation is waiting, or if it was cancelled while waiting
      */
     public Optional<LocalDateTime> getPickupDeadline() {
         return Optional.ofNullable(pickupDeadline);
@@ -121,12 +126,17 @@ public class Reservation {
     }
 
     /**
-     * Cancels a waiting reservation.
+     * Cancels a WAITING or READY reservation. Does not notify anyone and leaves the copy set aside
+     * untouched: prefer {@link Library#cancelReservation(String, String)}, which releases it and serves
+     * the waiting list. A reservation cancelled while READY keeps its history ({@link #isFulfilled()},
+     * {@link #getFulfilledBy()}, {@link #getReadyAt()} and {@link #getPickupDeadline()}).
      *
-     * @throws IllegalStateException if the reservation is not WAITING
+     * @throws IllegalStateException if the reservation is COLLECTED, CANCELLED or EXPIRED
      */
     public void cancel() {
-        requireStatus(ReservationStatus.WAITING, "cancelled");
+        if (status != ReservationStatus.WAITING && status != ReservationStatus.READY) {
+            throw new IllegalStateException("Reservation " + id + " is " + status + " and cannot be cancelled");
+        }
         status = ReservationStatus.CANCELLED;
     }
 

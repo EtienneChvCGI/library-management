@@ -4,8 +4,8 @@ package com.example.library;
  * Status of a {@link Reservation}.
  *
  * <p>Allowed transitions: {@code WAITING -> READY} (a copy is set aside),
- * {@code WAITING -> CANCELLED}, {@code READY -> COLLECTED} (the member borrowed the copy)
- * and {@code READY -> EXPIRED} (the copy was not collected in time).
+ * {@code WAITING -> CANCELLED}, {@code READY -> COLLECTED} (the member borrowed the copy),
+ * {@code READY -> EXPIRED} (the copy was not collected in time) and {@code READY -> CANCELLED}.
  * {@code COLLECTED}, {@code CANCELLED} and {@code EXPIRED} are final.
  */
 public enum ReservationStatus {
@@ -15,7 +15,7 @@ public enum ReservationStatus {
     READY,
     /** The member borrowed the copy set aside for them. */
     COLLECTED,
-    /** Cancelled while waiting. */
+    /** Cancelled by the member, while waiting or ready. */
     CANCELLED,
     /** The copy set aside was not collected before the pickup deadline. */
     EXPIRED

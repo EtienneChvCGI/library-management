@@ -1,5 +1,7 @@
 # Spécification : réservations en file d'attente, limite et expiration du retrait
 
+> **Note : remplacée en partie par [annulation-reservation.md](annulation-reservation.md).** Cette spécification ultérieure autorise l'annulation d'une réservation READY : `cancel()` est possible depuis WAITING ou READY, et `Library.cancelReservation(reservationId, memberId)` libère l'exemplaire mis de côté. Sur ce point, elle remplace les passages suivants de ce document : la question sur `cancel()` d'une réservation READY en 0.6, la liste des transitions de la section 2 (ajout de READY → CANCELLED), la règle R13, le cas limite C15, la partie `cancel` du critère CA4, et les commentaires sur `cancel()` en section 6 (`Reservation`) et en section 7 (CLAUDE.md). Le reste de ce document est inchangé.
+
 Demande d'origine :
 
 > Réservation de livres : un membre peut réserver un livre actuellement emprunté. Les réservations forment une file d'attente par ordre d'arrivée. Un membre a au maximum 3 réservations actives. Au retour du livre, la réservation la plus ancienne passe à « disponible » et expire si le livre n'est pas retiré sous 48 heures.

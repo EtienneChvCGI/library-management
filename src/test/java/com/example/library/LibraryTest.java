@@ -1535,4 +1535,404 @@ class LibraryTest {
             assertEquals(0, alicesLoan.getRenewals());
         }
     }
+
+    // =====================================================================
+    // Cancelling a reservation (docs/specs/annulation-reservation.md)
+    // =====================================================================
+
+    /** Moment of the cancellation in K3: between readyAt (01-05T00:00) and the deadline (01-08T00:00). */
+    private static final LocalDateTime CANCEL_AT = LocalDateTime.of(2026, 1, 6, 12, 0);
+
+    /** Alice borrows Effective Java (its only copy C), then Sam reserves it (R1) and Paul reserves it (R2). */
+    private List<Reservation> samThenPaulWaiting() {
+        library.borrow(EJ, "M1");
+        return List.of(library.reserve(EJ, "M2"), library.reserve(EJ, "M3"));
+    }
+
+    /** {@link #samThenPaulWaiting()}, then Alice returns C now: R1 READY until 2026-01-08T00:00, R2 WAITING. */
+    private List<Reservation> samReadyPaulWaiting() {
+        List<Reservation> queue = samThenPaulWaiting();
+        library.giveBack(copyIdOf(effectiveJava));
+        return queue;
+    }
+
+    @Nested
+    class CancelReservation {
+
+        @Test
+        void cancellingAWaitingReservationReturnsItCancelledAndTouchesNoCopy() {   // CA1, CA10, R5, R7, R8, K1
+            List<Reservation> queue = samThenPaulWaiting();
+            BookCopy copy = effectiveJava.getCopies().get(0);
+
+            Reservation cancelled = library.cancelReservation("R1", "M2");
+
+            assertAll(
+                    () -> assertSame(queue.get(0), cancelled),
+                    () -> assertEquals(ReservationStatus.CANCELLED, cancelled.getStatus()),
+                    () -> assertFalse(cancelled.isActive()),
+                    () -> assertFalse(cancelled.isFulfilled()),
+                    () -> assertTrue(cancelled.getReadyAt().isEmpty()),
+                    () -> assertTrue(cancelled.getPickupDeadline().isEmpty()),
+                    () -> assertEquals(ReservationStatus.WAITING, queue.get(1).getStatus()),
+                    () -> assertEquals(CopyStatus.BORROWED, copy.getStatus()));
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void aCancelledWaitingReservationIsSkippedWhenTheCopyComesBack() {         // CA2, K2
+            List<Reservation> queue = samThenPaulWaiting();
+            library.cancelReservation("R1", "M2");
+
+            library.giveBack(copyIdOf(effectiveJava));
+
+            assertEquals(ReservationStatus.CANCELLED, queue.get(0).getStatus());
+            assertEquals(ReservationStatus.READY, queue.get(1).getStatus());
+            assertSame(effectiveJava.getCopies().get(0), queue.get(1).getFulfilledBy().orElseThrow());
+            verify(notifier).send(same(paul), contains("Effective Java"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        @Test
+        void cancellingAReadyReservationGivesTheCopyToTheNextWaitingMemberAsOfNow() {  // CA3, CA5, CA10, R6, R7, R8, R12, K3
+            List<Reservation> queue = samReadyPaulWaiting();
+            Reservation samsReservation = queue.get(0);
+            Reservation paulsReservation = queue.get(1);
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            clearInvocations(notifier);
+            clock.setNow(CANCEL_AT);
+
+            Reservation cancelled = library.cancelReservation("R1", "M2");
+
+            assertAll(
+                    () -> assertSame(samsReservation, cancelled),
+                    () -> assertEquals(ReservationStatus.CANCELLED, samsReservation.getStatus()),
+                    () -> assertFalse(samsReservation.isActive()),
+                    () -> assertTrue(samsReservation.isFulfilled()),
+                    () -> assertSame(copy, samsReservation.getFulfilledBy().orElseThrow()),
+                    () -> assertEquals(READY_AT, samsReservation.getReadyAt().orElseThrow()),
+                    () -> assertEquals(PICKUP_DEADLINE, samsReservation.getPickupDeadline().orElseThrow()),
+                    () -> assertEquals(ReservationStatus.READY, paulsReservation.getStatus()),
+                    () -> assertSame(copy, paulsReservation.getFulfilledBy().orElseThrow()),
+                    () -> assertEquals(library.now(), paulsReservation.getReadyAt().orElseThrow()),
+                    () -> assertEquals(CANCEL_AT, paulsReservation.getReadyAt().orElseThrow()),
+                    () -> assertEquals(LocalDateTime.of(2026, 1, 9, 12, 0), paulsReservation.getPickupDeadline().orElseThrow()),
+                    () -> assertEquals(CopyStatus.RESERVED, copy.getStatus()));
+            verify(notifier, times(1)).send(same(paul), contains("2026-01-09T12:00"));
+            verifyNoMoreInteractions(notifier);                                     // nothing to Sam
+        }
+
+        @ParameterizedTest(name = "[{index}] then {0} borrows the released copy")
+        @ValueSource(strings = {"M2", "M3"})
+        void withNobodyWaitingTheReleasedCopyBecomesAvailable(String borrowerId) {  // CA4, K4
+            Reservation reservation = samsReadyReservation();
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            clearInvocations(notifier);
+            clock.setNow(CANCEL_AT);
+
+            library.cancelReservation("R1", "M2");
+
+            assertEquals(ReservationStatus.CANCELLED, reservation.getStatus());
+            assertEquals(CopyStatus.AVAILABLE, copy.getStatus());
+            assertEquals(1, effectiveJava.availableCopies());
+            assertThrows(IllegalStateException.class, () -> library.reserve(EJ, "M2"));
+            Loan loan = library.borrow(EJ, borrowerId);
+            assertSame(copy, loan.getCopy());
+            assertEquals(borrowerId, loan.getMember().getId());
+            verifyNoInteractions(notifier);
+        }
+
+        @ParameterizedTest(name = "[{index}] cancel at {0} -> {1}")
+        @CsvSource({
+                "2026-01-07T23:59, CANCELLED",
+                "2026-01-08T00:00, CANCELLED",     // K5: exactly at the deadline
+                "2026-01-08T00:01, EXPIRED"        // K6: expires at the start of the call, then ISE
+        })
+        void cancellingIsPossibleUntilThePickupDeadlineIncluded(LocalDateTime moment,      // CA6, R3, R4, K5, K6
+                                                                ReservationStatus expected) {
+            List<Reservation> queue = samReadyPaulWaiting();
+            Reservation paulsReservation = queue.get(1);
+            clearInvocations(notifier);
+            clock.setNow(moment);
+
+            if (expected == ReservationStatus.CANCELLED) {
+                assertSame(queue.get(0), library.cancelReservation("R1", "M2"));
+            } else {
+                assertThrows(IllegalStateException.class, () -> library.cancelReservation("R1", "M2"));
+            }
+
+            assertAll(
+                    () -> assertEquals(expected, queue.get(0).getStatus()),
+                    () -> assertEquals(ReservationStatus.READY, paulsReservation.getStatus()),
+                    () -> assertEquals(moment, paulsReservation.getReadyAt().orElseThrow()),
+                    () -> assertEquals(moment.plusHours(72), paulsReservation.getPickupDeadline().orElseThrow()),
+                    () -> assertEquals(CopyStatus.RESERVED, effectiveJava.getCopies().get(0).getStatus()));
+            int expiryNotices = expected == ReservationStatus.EXPIRED ? 1 : 0;
+            verify(notifier, times(expiryNotices)).send(same(sam), contains("expiré"));
+            verify(notifier).send(same(paul), contains("Effective Java"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        /** Brings Sam's reservation R1 on Effective Java to a final status through the facade. */
+        private Reservation samsReservationIn(String state) {
+            return switch (state) {
+                case "COLLECTED" -> {
+                    Reservation r = samsReadyReservation();
+                    library.borrow(EJ, "M2");
+                    yield r;
+                }
+                case "CANCELLED_FROM_WAITING" -> {
+                    library.borrow(EJ, "M1");
+                    Reservation r = library.reserve(EJ, "M2");
+                    library.cancelReservation("R1", "M2");
+                    yield r;
+                }
+                case "CANCELLED_FROM_READY" -> {
+                    Reservation r = samsReadyReservation();
+                    library.cancelReservation("R1", "M2");
+                    yield r;
+                }
+                case "EXPIRED" -> {
+                    Reservation r = samsReadyReservation();
+                    clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+                    library.expireReservations();
+                    yield r;
+                }
+                default -> throw new AssertionError(state);
+            };
+        }
+
+        @ParameterizedTest(name = "[{index}] {0} -> ISE, still {1}")
+        @CsvSource({
+                "COLLECTED,              COLLECTED",    // K8
+                "CANCELLED_FROM_WAITING, CANCELLED",    // K7
+                "CANCELLED_FROM_READY,   CANCELLED",    // K7
+                "EXPIRED,                EXPIRED"
+        })
+        void finalReservationsCannotBeCancelled(String state, ReservationStatus status) {   // CA7, R4, K7, K8
+            Reservation reservation = samsReservationIn(state);
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            CopyStatus copyBefore = copy.getStatus();
+            List<LoanStatus> loansBefore = library.getLoans().stream().map(Loan::getStatus).toList();
+            List<Book> samsBooksBefore = List.copyOf(sam.getBorrowedBooks());
+            clearInvocations(notifier);
+
+            assertThrows(IllegalStateException.class, () -> library.cancelReservation("R1", "M2"));
+
+            assertAll(
+                    () -> assertEquals(status, reservation.getStatus()),
+                    () -> assertEquals(copyBefore, copy.getStatus()),
+                    () -> assertEquals(loansBefore, library.getLoans().stream().map(Loan::getStatus).toList()),
+                    () -> assertEquals(samsBooksBefore, sam.getBorrowedBooks()),
+                    () -> assertEquals(1, library.getReservations().size()));
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void cancellingACollectedReservationLeavesTheLoanActive() {                 // CA7, K8
+            Reservation reservation = samsReadyReservation();
+            Loan samsLoan = library.borrow(EJ, "M2");
+
+            assertThrows(IllegalStateException.class, () -> library.cancelReservation("R1", "M2"));
+
+            assertEquals(ReservationStatus.COLLECTED, reservation.getStatus());
+            assertEquals(LoanStatus.ACTIVE, samsLoan.getStatus());
+            assertEquals(CopyStatus.BORROWED, samsLoan.getCopy().getStatus());
+        }
+
+        @ParameterizedTest(name = "[{index}] cancelReservation(<{0}>, <{1}>) -> IAE")
+        @CsvSource(value = {
+                "R99,   M2",
+                "NULL,  M2",
+                "'',    M2",
+                "'   ', M2",
+                "R1,    M99",
+                "R1,    NULL",
+                "R1,    ''",
+                "R1,    M3",       // K9: Paul cancels Sam's reservation
+                "R2,    M2",       // Sam cancels Paul's reservation
+                "R1,    M1"        // Alice has no reservation at all
+        }, nullValues = "NULL")
+        void invalidArgumentsThrowWithoutChangingAnythingOrExpiring(String reservationId, String memberId) {  // CA8, R2, K9, K10
+            List<Reservation> queue = samReadyPaulWaiting();
+            clearInvocations(notifier);
+            clock.setNow(PICKUP_DEADLINE.plusDays(1));                              // R1 is past its deadline
+
+            assertThrows(IllegalArgumentException.class, () -> library.cancelReservation(reservationId, memberId));
+
+            assertAll(
+                    () -> assertEquals(ReservationStatus.READY, queue.get(0).getStatus()),
+                    () -> assertEquals(ReservationStatus.WAITING, queue.get(1).getStatus()),
+                    () -> assertEquals(CopyStatus.RESERVED, effectiveJava.getCopies().get(0).getStatus()),
+                    () -> assertEquals(queue, library.getReservations()));
+            verifyNoInteractions(notifier);
+        }
+
+        @ParameterizedTest(name = "[{index}] cancelReservation({0}, {1}) -> \"{2}\"")
+        @CsvSource({
+                "R99, M99, No reservation",        // the reservation is checked first
+                "R1,  M99, No member",             // then the member
+                "R1,  M3,  does not belong"        // then the holder
+        })
+        void argumentsAreCheckedInTheSpecifiedOrder(String reservationId, String memberId, String fragment) {  // R2
+            samThenPaulWaiting();
+
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> library.cancelReservation(reservationId, memberId));
+
+            assertTrue(e.getMessage().contains(fragment), e.getMessage());
+        }
+
+        @Test
+        void holderCheckComesBeforeTheFinalStatusCheck() {                          // R2 before R4
+            samThenPaulWaiting();
+            library.cancelReservation("R1", "M2");
+
+            assertThrows(IllegalArgumentException.class, () -> library.cancelReservation("R1", "M3"));
+            assertThrows(IllegalStateException.class, () -> library.cancelReservation("R1", "M2"));
+        }
+
+        @Test
+        void cancellingAReadyReservationWhoseCopyWasLostLeavesTheCopyLost() {      // CA9, R6, K11
+            List<Reservation> queue = samReadyPaulWaiting();
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            copy.markLost();
+            clearInvocations(notifier);
+
+            Reservation cancelled = library.cancelReservation("R1", "M2");
+
+            assertAll(
+                    () -> assertEquals(ReservationStatus.CANCELLED, cancelled.getStatus()),
+                    () -> assertTrue(cancelled.isFulfilled()),
+                    () -> assertEquals(CopyStatus.LOST, copy.getStatus()),
+                    () -> assertEquals(ReservationStatus.WAITING, queue.get(1).getStatus()),
+                    () -> assertTrue(queue.get(1).getFulfilledBy().isEmpty()));
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void cancellingDoesNotReleaseACopyStillHeldByAnotherReadyReservation() {   // R6 guard shared with expiration
+            List<Reservation> queue = samReadyPaulWaiting();                        // READY for Sam until 01-08
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            copy.releaseReservation();                                              // bypasses the facade
+            clock.setNow(LocalDateTime.of(2026, 1, 6, 0, 0));
+            library.copyBecameAvailable(copy);                                      // READY for Paul until 01-09
+            clearInvocations(notifier);
+            clock.setNow(CANCEL_AT);
+
+            library.cancelReservation("R1", "M2");
+
+            assertEquals(ReservationStatus.CANCELLED, queue.get(0).getStatus());
+            assertEquals(ReservationStatus.READY, queue.get(1).getStatus());
+            assertEquals(LocalDateTime.of(2026, 1, 6, 0, 0), queue.get(1).getReadyAt().orElseThrow());
+            assertEquals(CopyStatus.RESERVED, copy.getStatus());
+            verifyNoInteractions(notifier);
+            assertSame(copy, library.borrow(EJ, "M3").getCopy());
+        }
+
+        @ParameterizedTest(name = "[{index}] cancelling the {0} reservation frees a slot")
+        @EnumSource(value = ReservationStatus.class, names = {"READY", "WAITING"})
+        void cancellingFreesASlotUnderTheReservationLimit(ReservationStatus cancelledStatus) {  // CA11, R10, K12
+            for (int i = 0; i < 4; i++) {
+                extraBookHeldByPaul(i);
+            }
+            Reservation ready = library.reserve("isbn-0", "M2");
+            Reservation waiting = library.reserve("isbn-1", "M2");
+            library.reserve("isbn-2", "M2");
+            library.giveBack("isbn-0-1");                                           // Sam: 1 READY + 2 WAITING
+            assertEquals(ReservationStatus.READY, ready.getStatus());
+            assertThrows(IllegalStateException.class, () -> library.reserve("isbn-3", "M2"));
+
+            Reservation toCancel = cancelledStatus == ReservationStatus.READY ? ready : waiting;
+            library.cancelReservation(toCancel.getId(), "M2");
+
+            Reservation fourth = library.reserve("isbn-3", "M2");
+            assertEquals(ReservationStatus.WAITING, fourth.getStatus());
+            assertEquals(ReservationStatus.CANCELLED, toCancel.getStatus());
+        }
+
+        @Test
+        void cancellingTheOnlyWaitingReservationUnblocksRenewal() {                // CA12, R10, K13
+            Loan loan = library.borrow(EJ, "M1");
+            library.reserve(EJ, "M2");
+            assertThrows(IllegalStateException.class, () -> library.renew(copyIdOf(effectiveJava)));
+
+            library.cancelReservation("R1", "M2");
+            library.renew(copyIdOf(effectiveJava));
+
+            assertEquals(DUE.plusDays(14), loan.getDueDate());
+            assertEquals(1, loan.getRenewals());
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void cancellingAReadyReservationCanUnblockRenewal() {                       // CA12, K14
+            BookCopy first = effectiveJava.getCopies().get(0);
+            BookCopy second = librarian.addCopy(effectiveJava);
+            library.borrow(EJ, "M1");                                               // first
+            Loan secondLoan = library.borrow(EJ, "M1");                             // second
+            assertSame(second, secondLoan.getCopy());
+            Reservation samsReservation = library.reserve(EJ, "M2");
+            Reservation paulsReservation = library.reserve(EJ, "M3");
+            library.giveBack(first.getCopyId());                                    // R1 READY, R2 WAITING
+            assertThrows(IllegalStateException.class, () -> library.renew(second.getCopyId()));
+
+            library.cancelReservation("R1", "M2");
+
+            assertEquals(ReservationStatus.CANCELLED, samsReservation.getStatus());
+            assertEquals(ReservationStatus.READY, paulsReservation.getStatus());
+            assertSame(first, paulsReservation.getFulfilledBy().orElseThrow());
+            assertTrue(library.getReservations().stream().noneMatch(Reservation::isActive));
+            library.renew(second.getCopyId());
+            assertEquals(1, secondLoan.getRenewals());
+            assertEquals(DUE.plusDays(14), secondLoan.getDueDate());
+        }
+
+        @Test
+        void memberCanReserveTheBookAgainAfterCancellingAReadyReservation() {      // CA13, R10, K15
+            List<Reservation> queue = samReadyPaulWaiting();
+            clock.setNow(CANCEL_AT);
+            library.cancelReservation("R1", "M2");                                  // C goes to Paul
+
+            Reservation again = library.reserve(EJ, "M2");
+
+            assertEquals(ReservationStatus.WAITING, again.getStatus());
+            assertEquals("R3", again.getId());
+            assertEquals(List.of(queue.get(0), queue.get(1), again), library.getReservations());
+
+            library.borrow(EJ, "M3");                                               // Paul collects
+            library.giveBack(copyIdOf(effectiveJava));                              // Sam is next in line
+            assertEquals(ReservationStatus.READY, again.getStatus());
+        }
+
+        @Test
+        void findReservationReturnsTheReservationWithThisId() {                     // CA14, R11, K16
+            List<Reservation> queue = samThenPaulWaiting();
+
+            assertSame(queue.get(0), library.findReservation("R1").orElseThrow());
+            assertSame(queue.get(1), library.findReservation("R2").orElseThrow());
+
+            library.cancelReservation("R1", "M2");
+
+            assertSame(queue.get(0), library.findReservation("R1").orElseThrow());
+        }
+
+        @ParameterizedTest(name = "[{index}] findReservation(<{0}>) is empty")
+        @CsvSource(value = {"R99", "NULL", "''", "'   '"}, nullValues = "NULL")
+        void findReservationIsEmptyForAnUnknownOrNullId(String reservationId) {    // CA14, R11, K16
+            samThenPaulWaiting();
+
+            assertTrue(library.findReservation(reservationId).isEmpty());
+        }
+
+        @Test
+        void cancelledReservationStaysInTheUnmodifiableHistory() {                  // CA16, R11
+            List<Reservation> queue = samReadyPaulWaiting();
+            Reservation cancelled = library.cancelReservation("R1", "M2");
+
+            assertEquals(queue, library.getReservations());
+            assertTrue(library.getReservations().contains(cancelled));
+            assertThrows(UnsupportedOperationException.class, () -> library.getReservations().add(cancelled));
+            assertThrows(UnsupportedOperationException.class, () -> library.getReservations().remove(cancelled));
+        }
+    }
 }
