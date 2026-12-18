@@ -237,6 +237,7 @@ class LoanTest {
             "2026-01-19, false",
             "2026-01-20, true"
     })
+    @SuppressWarnings("deprecation")   // the 2-argument version is kept and still tested
     void sendReminderNotifiesBorrower(LocalDate today, boolean overdue) {
         RecordingNotifier notifier = new RecordingNotifier();
 
@@ -251,6 +252,7 @@ class LoanTest {
     }
 
     @Test
+    @SuppressWarnings("deprecation")
     void sendReminderOnClosedLoanThrows() {
         RecordingNotifier notifier = new RecordingNotifier();
         loan.close(DUE, calculator);
@@ -260,8 +262,61 @@ class LoanTest {
     }
 
     @Test
+    @SuppressWarnings("deprecation")
     void sendReminderWithNullNotifierThrows() {
         assertThrows(IllegalArgumentException.class, () -> loan.sendReminder(DUE, null));
+    }
+
+    // ---- reminder with the fine already due (docs/specs/rappel-echeance.md) ----
+
+    @ParameterizedTest(name = "[{index}] reminder on {0} -> {1}")
+    @CsvSource(delimiter = '|', value = {
+            "2026-01-16 | Rappel : « Effective Java » est à rendre au plus tard le 2026-01-19.",
+            "2026-01-19 | Rappel : « Effective Java » est à rendre au plus tard le 2026-01-19.",
+            "2026-01-20 | Retard : « Effective Java » devait être rendu le 2026-01-19. Amende due à ce jour : 0.20.",
+            "2026-01-22 | Retard : « Effective Java » devait être rendu le 2026-01-19. Amende due à ce jour : 0.60.",
+            "2026-03-20 | Retard : « Effective Java » devait être rendu le 2026-01-19. Amende due à ce jour : 10.00."
+    })
+    void sendReminderWithCalculatorSendsTheExpectedMessage(LocalDate today, String expected) {
+        RecordingNotifier notifier = new RecordingNotifier();
+
+        loan.sendReminder(today, notifier, calculator);
+
+        assertEquals(1, notifier.sent.size());
+        assertSame(alice, notifier.sent.get(0).member());
+        assertEquals(expected, notifier.sent.get(0).message());
+    }
+
+    @Test
+    void sendReminderWithCalculatorLeavesTheLoanUnchanged() {
+        RecordingNotifier notifier = new RecordingNotifier();
+
+        loan.sendReminder(DUE.plusDays(30), notifier, calculator);
+
+        assertTrue(loan.getFine().isEmpty());
+        assertEquals(LoanStatus.ACTIVE, loan.getStatus());
+        assertEquals(DUE, loan.getDueDate());
+        assertEquals(CopyStatus.BORROWED, copy.getStatus());
+        assertEquals(0, alice.unpaidFines().compareTo(BigDecimal.ZERO));
+    }
+
+    @Test
+    void sendReminderWithCalculatorRejectsNullArguments() {
+        RecordingNotifier notifier = new RecordingNotifier();
+
+        assertThrows(IllegalArgumentException.class, () -> loan.sendReminder(null, notifier, calculator));
+        assertThrows(IllegalArgumentException.class, () -> loan.sendReminder(DUE, null, calculator));
+        assertThrows(IllegalArgumentException.class, () -> loan.sendReminder(DUE, notifier, null));
+        assertTrue(notifier.sent.isEmpty());
+    }
+
+    @Test
+    void sendReminderWithCalculatorOnClosedLoanThrows() {
+        RecordingNotifier notifier = new RecordingNotifier();
+        loan.close(DUE, calculator);
+
+        assertThrows(IllegalStateException.class, () -> loan.sendReminder(DUE.plusDays(5), notifier, calculator));
+        assertTrue(notifier.sent.isEmpty());
     }
 
     // ---- edge cases not covered above ----
@@ -287,6 +342,7 @@ class LoanTest {
     }
 
     @Test
+    @SuppressWarnings("deprecation")
     void nullDatesThrowAndLeaveTheLoanUnchanged() {
         RecordingNotifier notifier = new RecordingNotifier();
 
@@ -344,5 +400,38 @@ class LoanTest {
         assertEquals(LoanStatus.RETURNED, loan.getStatus());
         assertTrue(loan.getFine().isEmpty());
         assertEquals(Money.ZERO, alice.unpaidFines());
+    }
+
+    // ---- progressive fine (docs/specs/amende-progressive.md, criterion 7) ----
+
+    @Test
+    void closeEightDaysLateWithProgressiveCalculatorCreatesAFineOf190() {
+        loan.close(DUE.plusDays(8), new ProgressiveFineCalculator());
+
+        Fine fine = loan.getFine().orElseThrow();
+        assertEquals(new BigDecimal("1.90"), fine.getAmount());
+        assertFalse(fine.isPaid());
+        assertEquals(new BigDecimal("1.90"), alice.unpaidFines());
+        assertEquals(LoanStatus.RETURNED, loan.getStatus());
+    }
+
+    @Test
+    void closeOnTheDueDateWithProgressiveCalculatorCreatesNoFine() {
+        loan.close(DUE, new ProgressiveFineCalculator());
+
+        assertEquals(LoanStatus.RETURNED, loan.getStatus());
+        assertTrue(loan.getFine().isEmpty());
+        assertEquals(Money.ZERO, alice.unpaidFines());
+    }
+
+    @Test
+    void reminderWithProgressiveCalculatorStatesTheTieredFineWithoutCreatingIt() {
+        RecordingNotifier notifier = new RecordingNotifier();
+
+        loan.sendReminder(DUE.plusDays(8), notifier, new ProgressiveFineCalculator());
+
+        assertEquals("Retard : « Effective Java » devait être rendu le 2026-01-19. Amende due à ce jour : 1.90.",
+                notifier.sent.get(0).message());
+        assertTrue(loan.getFine().isEmpty());
     }
 }

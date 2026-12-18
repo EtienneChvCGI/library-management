@@ -3,7 +3,7 @@ package com.example.library;
 import java.math.BigDecimal;
 
 /** A fixed amount per day late, capped. */
-public class StandardFineCalculator implements FineCalculator {
+public final class StandardFineCalculator implements FineCalculator {
 
     public static final BigDecimal DEFAULT_RATE_PER_DAY = new BigDecimal("0.20");
     public static final BigDecimal DEFAULT_CAP = new BigDecimal("10.00");

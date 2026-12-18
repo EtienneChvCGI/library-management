@@ -1,6 +1,6 @@
 # Diagramme de classes — Gestion de bibliothèque
 
-Ce document décrit le modèle **tel qu'il est implémenté** dans le package `com.example.library`. Le diagramme d'origine est [4ff5628ea0244ec3f86b242955e4117a.png](4ff5628ea0244ec3f86b242955e4117a.png). La section 4 liste les écarts avec ce diagramme et leur justification.
+Ce document décrit le modèle **tel qu'il est implémenté** dans le package `com.example.library`. Le diagramme d'origine est [4ff5628ea0244ec3f86b242955e4117a.png](4ff5628ea0244ec3f86b242955e4117a.png). La section 4 liste les écarts avec ce diagramme et leur justification. Le diagramme d'origine compte 17 classes et interfaces et 3 énumérations. Le code en compte 20, car il ajoute `RegularMember`, `SearchCriteria` et `ProgressiveFineCalculator` (section 4.1), sans compter les classes techniques (section 2.7).
 
 Conventions du code :
 
@@ -38,7 +38,7 @@ classDiagram
     }
 
     class Library {
-        +REMINDER_DAYS_BEFORE_DUE = 2$
+        +REMINDER_DAYS_BEFORE_DUE = 3$
         -name : String
         +addBook(book)
         +registerMember(member)
@@ -144,7 +144,9 @@ classDiagram
         +renew(today)
         +isOverdue(date) boolean
         +close(returnDate, calculator)
+        %% sendReminder(today, notifier) est @Deprecated : utiliser la version à 3 arguments
         +sendReminder(today, notifier)
+        +sendReminder(today, notifier, calculator)
         +getFine() Optional~Fine~
     }
     class Fine {
@@ -159,6 +161,13 @@ classDiagram
     }
     class StandardFineCalculator {
         -ratePerDay : BigDecimal = 0.20
+        -cap : BigDecimal = 10.00
+        +compute(daysLate) BigDecimal
+    }
+    class ProgressiveFineCalculator {
+        -initialRate : BigDecimal = 0.20
+        -initialDays : int = 7
+        -laterRate : BigDecimal = 0.50
         -cap : BigDecimal = 10.00
         +compute(daysLate) BigDecimal
     }
@@ -203,7 +212,7 @@ classDiagram
     Member "1" -- "*" Loan : emprunte
     Loan --> LoanPolicy : règles
     Loan "1" *-- "0..1" Fine : génère
-    Loan ..> FineCalculator : close
+    Loan ..> FineCalculator : close, sendReminder
     Loan ..> Notifier : rappel d'échéance
 
     Reservation "*" --> "1" Member : réserve
@@ -211,6 +220,7 @@ classDiagram
     Reservation --> Notifier : notifie
 
     FineCalculator <|.. StandardFineCalculator
+    FineCalculator <|.. ProgressiveFineCalculator
     Notifier <|.. EmailNotifier
 ```
 
@@ -249,10 +259,11 @@ classDiagram
 | Classe | Rôle | Points clés |
 |---|---|---|
 | `LoanPolicy` | Règles d'emprunt | `standard()` vaut 10 emprunts, 14 jours et 2 renouvellements. `dueDate(from)` renvoie `from + loanDays`. `canBorrow(member)` est faux si le membre a une amende impayée ou détient déjà `min(maxLoans, member.maxLoans())` livres. |
-| `Loan` | Emprunt d'un exemplaire par un membre | Le constructeur marque l'exemplaire BORROWED et inscrit l'emprunt chez le membre. `renew(today)` ajoute `loanDays` à l'échéance ; il est refusé si l'emprunt est clos, en retard, ou déjà renouvelé `maxRenewals` fois. `isOverdue(date)` est vrai pour un emprunt actif quand la date dépasse l'échéance. `close(returnDate, calculator)` remet l'exemplaire en rayon, passe l'emprunt à RETURNED et crée une `Fine` si le montant est positif. `sendReminder(today, notifier)` envoie un rappel ou un avis de retard. |
+| `Loan` | Emprunt d'un exemplaire par un membre | Le constructeur marque l'exemplaire BORROWED et inscrit l'emprunt chez le membre. `renew(today)` ajoute `loanDays` à l'échéance ; il est refusé si l'emprunt est clos, en retard, ou déjà renouvelé `maxRenewals` fois. `isOverdue(date)` est vrai pour un emprunt actif quand la date dépasse l'échéance. `close(returnDate, calculator)` remet l'exemplaire en rayon, passe l'emprunt à RETURNED et crée une `Fine` si le montant est positif. `sendReminder(today, notifier)` envoie un rappel ou un avis de retard ; elle est `@Deprecated`. `sendReminder(today, notifier, calculator)`, utilisée par `Library.sendReminders()`, fait de même, mais son avis de retard indique en plus le montant `calculator.compute(jours de retard)` ; elle ne crée aucune `Fine` et ne modifie pas l'emprunt. |
 | `Fine` | Amende (`id`, `amount`, `paid`) | `pay()` lève une ISE si l'amende est déjà payée. |
 | `FineCalculator` (interface) | Calcul d'une amende | `compute(long daysLate): BigDecimal` |
-| `StandardFineCalculator` | Implémentation par défaut | 0,20 par jour de retard, plafonné à 10,00. Le taux garde sa précision ; seul le résultat est arrondi. |
+| `StandardFineCalculator` | Implémentation par défaut | Classe `final`. 0,20 par jour de retard, plafonné à 10,00. Le taux garde sa précision ; seul le résultat est arrondi. |
+| `ProgressiveFineCalculator` | Barème par tranches | Classe `final`. 0,20 par jour pendant les 7 premiers jours de retard, puis 0,50 par jour, plafonné à 10,00 (plafond atteint à 25 jours). Les taux gardent leur pleine précision ; seul le résultat est arrondi. Un barème dégressif (second taux inférieur au premier) est accepté. `StandardFineCalculator` reste l'implémentation utilisée par défaut (démo et tests) ; celle-ci s'injecte par le constructeur de `Library`. |
 
 ### 2.5 Notification et réservation
 
@@ -266,7 +277,7 @@ classDiagram
 
 | Classe | Rôle | Points clés |
 |---|---|---|
-| `Library` | Point d'entrée : `name`, `LoanPolicy`, `FineCalculator`, `Notifier` et `Clock` injectés | Le catalogue est indexé par ISBN et les membres par id, sans doublons. `borrow` vérifie le livre et le membre, les amendes impayées, la limite d'emprunts et la disponibilité, et sert d'abord l'exemplaire mis de côté pour le membre. `giveBack` clôt l'emprunt (avec une amende en cas de retard) et attribue l'exemplaire à la plus ancienne réservation active. `renew` est refusé si le livre a une réservation active. `reserve` n'est possible que si aucun exemplaire n'est disponible, et si le membre ne détient pas déjà le livre, ne l'attend pas déjà et n'a pas d'exemplaire mis de côté. `sendReminders` traite les emprunts en retard ou dont l'échéance tombe dans les 2 jours. |
+| `Library` | Point d'entrée : `name`, `LoanPolicy`, `FineCalculator`, `Notifier` et `Clock` injectés | Le catalogue est indexé par ISBN et les membres par id, sans doublons. `borrow` vérifie le livre et le membre, les amendes impayées, la limite d'emprunts et la disponibilité, et sert d'abord l'exemplaire mis de côté pour le membre. `giveBack` clôt l'emprunt (avec une amende en cas de retard) et attribue l'exemplaire à la plus ancienne réservation active. `renew` est refusé si le livre a une réservation active. `reserve` n'est possible que si aucun exemplaire n'est disponible, et si le membre ne détient pas déjà le livre, ne l'attend pas déjà et n'a pas d'exemplaire mis de côté. `sendReminders` traite les emprunts en retard ou dont l'échéance tombe dans les 3 jours ; l'avis de retard indique l'amende due, calculée par le `FineCalculator` injecté, et les emprunts dont l'exemplaire est LOST sont ignorés. |
 | `Librarian` | Bibliothécaire (`id`, `name`) | S'inscrit auprès de sa bibliothèque. `addCopy(book)` génère l'id `<isbn>-<n>`, unique dans toute la bibliothèque, et sert une réservation en attente. `removeCopy(copyId)` ne retire qu'un exemplaire AVAILABLE ou LOST. `collectFine(fine)` encaisse une amende de sa bibliothèque ; `getCollectedFines()` renvoie le total encaissé. |
 | `SearchCriteria` (record) | Critères de recherche | `any().withTitle(..).withAuthor(..).withCategory(..).onlyAvailable()`. Les filtres ignorent la casse, et un filtre absent accepte tout. |
 
@@ -274,7 +285,7 @@ classDiagram
 
 | Classe | Rôle |
 |---|---|
-| `Money` (package-private) | Arrondit les montants à 2 décimales en HALF_EVEN et vérifie qu'ils sont positifs ou nuls. |
+| `Money` (package-private) | Arrondit les montants à 2 décimales en HALF_EVEN et vérifie qu'ils sont positifs ou nuls, au plus égaux à `MAX_VALUE` (1 000 000,00) et avec au plus `MAX_DECIMALS` (10) décimales significatives. Ces bornes sont contrôlées avant tout arrondi, pour qu'une valeur aberrante soit refusée par `IllegalArgumentException`. |
 | `Validation` (package-private) | `requireText` et `requireNonNull` pour valider les arguments. |
 | `LibraryApp` | Démonstration en console (`main`) : rejoue le scénario complet étape par étape, avec une horloge interne (`DemoClock`) qui fait avancer la date. |
 
@@ -283,7 +294,7 @@ classDiagram
 | Relation | Type | Multiplicité | Navigation | Réalisation dans le code |
 |---|---|---|---|---|
 | `RegularMember`, `StudentMember`, `PremiumMember` → `Member` | Héritage | — | — | Chaque sous-classe passe son `MembershipType` au constructeur. |
-| `EmailNotifier` → `Notifier`, `StandardFineCalculator` → `FineCalculator` | Implémentation | — | — | `implements` |
+| `EmailNotifier` → `Notifier`, `StandardFineCalculator` → `FineCalculator`, `ProgressiveFineCalculator` → `FineCalculator` | Implémentation | — | — | `implements` |
 | `Library` ◇ `Member` (membres) | Agrégation | 1 — * | Library → Member | `Map<String, Member>`, via `registerMember` |
 | `Library` ◇ `Book` (catalogue) | Agrégation | 1 — * | Library → Book | `Map<String, Book>`, via `addBook` |
 | `Library` → `LoanPolicy` (applique) | Association | 1 — 1 | Library → LoanPolicy | Injectée par le constructeur |
@@ -297,8 +308,8 @@ classDiagram
 | `Member` — `Loan` (emprunte) | Association | 1 — * | Dans les deux sens | Le constructeur de `Loan` appelle `member.addLoan`. |
 | `Loan` → `LoanPolicy` | Association | * — 1 | Loan → LoanPolicy | Utilisée pour l'échéance et les renouvellements |
 | `Loan` ◆ `Fine` (génère) | Composition | 1 — 0..1 | Loan → Fine | Créée par `close` si le montant est positif |
-| `Loan` ⇢ `FineCalculator` | Dépendance | — | — | Paramètre de `close` |
-| `Loan` ⇢ `Notifier` (rappel d'échéance) | Dépendance | — | — | Paramètre de `sendReminder` |
+| `Loan` ⇢ `FineCalculator` | Dépendance | — | — | Paramètre de `close` et de `sendReminder(today, notifier, calculator)` |
+| `Loan` ⇢ `Notifier` (rappel d'échéance) | Dépendance | — | — | Paramètre des deux `sendReminder`. Appelé par `Library.sendReminders()` avec le `Notifier` injecté. |
 | `Reservation` → `Member` (réserve) | Association | * — 1 | Reservation → Member | Champ `member` |
 | `Reservation` → `Book` (porte sur) | Association | * — 1 | Reservation → Book | Champ `book` |
 | `Reservation` → `Notifier` | Association | * — 1 | Reservation → Notifier | Injecté par le constructeur |
@@ -312,6 +323,7 @@ classDiagram
 |---|---|---|---|
 | **`RegularMember` ajoutée** | `Member` est abstraite avec 2 sous-classes, alors que `MembershipType.REGULAR` existe. | 3 sous-classes | Sans cette classe, aucun membre ne peut avoir le type REGULAR, puisque `Member` est abstraite. Elle a été ajoutée à la demande, avec une limite de 3 emprunts. |
 | `SearchCriteria` ajouté | `search(criteria)` sans type | Record immuable avec des méthodes `with…` | Donne un type au paramètre et rend la recherche combinable et testable. |
+| `ProgressiveFineCalculator` ajoutée | Absente : seule `StandardFineCalculator` implémente `FineCalculator` | Seconde implémentation de `FineCalculator`, par tranches | Ajoutée à la demande (spécification `docs/specs/amende-progressive.md`). Elle n'est pas utilisée par défaut et s'injecte dans `Library` à la place de `StandardFineCalculator`. |
 | `Money`, `Validation`, `LibraryApp` | Absentes | Classes techniques | Évitent de dupliquer l'arrondi et la validation, et fournissent la démonstration. Elles ne font pas partie du modèle métier. |
 
 ### 4.2 Attributs et méthodes
@@ -320,23 +332,23 @@ classDiagram
 |---|---|---|---|
 | **`Library.reserve(isbn, memberId)`** | Absente : aucune classe ne crée de `Reservation` | Méthode de la façade | Sans elle, le cycle de réservation n'a pas de point d'entrée. Elle centralise aussi les règles : aucun exemplaire disponible, pas de doublon, livre non détenu, pas d'exemplaire déjà mis de côté. |
 | `Library.renew(copyId)` | Absente | Renouvellement par la façade | Applique la règle « renouvellement refusé quand une réservation existe », que `Loan` ne peut pas vérifier seule. |
-| `Library.sendReminders()`, `today()`, `findBook`, `findMember`, accesseurs | Absents | Ajoutés | Rappels d'échéance, date issue de la `Clock`, consultation pour les tests et la démo. |
+| `Library.sendReminders()`, `today()`, `findBook`, `findMember`, accesseurs | Absents | Ajoutés | Rappels d'échéance, date issue de la `Clock`, consultation pour les tests et la démo. `sendReminders()` traite les emprunts en retard ou dont l'échéance tombe dans les 3 jours. L'avis de retard indique le montant de l'amende due, et les exemplaires LOST sont ignorés (spécification `docs/specs/rappel-echeance.md`). |
 | Montants en `BigDecimal` | `double` (`Fine.amount`, `unpaidFines`, `compute`, `ratePerDay`, `cap`) | `BigDecimal` | Pas d'erreur d'arrondi binaire. Montants à 2 décimales en HALF_EVEN. |
 | `Loan.renew(today)`, `isOverdue(date)`, `close(returnDate, calculator)` | Sans paramètre | Date et calculateur en paramètre | Le temps vient de la `Clock` de `Library`, ce qui rend les tests déterministes. Le calculateur est injecté plutôt que codé en dur. |
-| `Loan.sendReminder(today, notifier)` | Absente : seule la dépendance `Loan ⇢ Notifier` figure | Ajoutée | Réalise cette dépendance. |
+| `Loan.sendReminder(today, notifier)` et `sendReminder(today, notifier, calculator)` | Absentes : seule la dépendance `Loan ⇢ Notifier` figure | Ajoutées | Réalisent cette dépendance. La surcharge à 3 arguments, utilisée par `Library.sendReminders()`, indique dans l'avis de retard l'amende due à ce jour, sans créer de `Fine` ; le calculateur est injecté comme pour `close`. La version à 2 arguments est conservée pour ne pas casser l'API, mais marquée `@Deprecated` : son avis de retard ne donne pas le montant et elle ne filtre pas les exemplaires perdus. |
 | `BookCopy.markReserved()`, `releaseReservation()` | Absentes | Ajoutées | Le statut RESERVED n'avait aucune transition dans le diagramme. |
 | `Book.addCopy(copyId)` | Absente | Ajoutée | Le livre crée ses exemplaires, ce qui réalise la composition. |
 | `Reservation.isFulfilled()`, `getFulfilledBy()` | Absentes | Ajoutées | Distinguent une réservation annulée d'une réservation satisfaite, et retrouvent l'exemplaire mis de côté. |
 | `Librarian.getCollectedFines()` | Absente | Ajoutée | Total des amendes encaissées. |
 | `LoanPolicy.standard()`, règle des amendes dans `canBorrow` | Absentes | Ajoutées | Politique par défaut ; un membre qui a une amende impayée ne peut pas emprunter. |
-| `LoanStatus.OVERDUE` et `LOST` | Présents | Présents mais jamais utilisés | Le retard est calculé à la demande par `isOverdue(date)` au lieu d'être stocké. La perte d'un emprunt n'est pas encore gérée. |
+| `LoanStatus.OVERDUE` et `LOST` | Présents | Présents mais jamais utilisés | Le retard est calculé à la demande par `isOverdue(date)` au lieu d'être stocké. La perte d'un emprunt n'est pas encore gérée : un emprunt dont l'exemplaire est LOST (`BookCopy.markLost`) reste ACTIVE, et `Library.sendReminders()` l'ignore. |
 | `PremiumMember.subscriptionEnd` | Attribut | Attribut sans effet | Le diagramme ne donne aucune règle d'expiration de l'abonnement. |
 
 ### 4.3 Relations
 
 | Écart | Diagramme d'origine | Code | Justification |
 |---|---|---|---|
-| `Fine ⇢ FineCalculator` | L'amende dépend du calculateur | `Loan.close` utilise le calculateur ; `Fine` ne reçoit qu'un montant. | L'emprunt connaît le nombre de jours de retard. L'amende reste une simple valeur. |
+| `Fine ⇢ FineCalculator` | L'amende dépend du calculateur | `Loan.close` et `Loan.sendReminder` utilisent le calculateur ; `Fine` ne reçoit qu'un montant. | L'emprunt connaît le nombre de jours de retard. L'amende reste une simple valeur. |
 | `Book ◆ 1..* BookCopy` | Au moins un exemplaire | 0 exemplaire possible | Un livre est créé avant ses exemplaires (`addCopy`), et le bibliothécaire peut les retirer tous (`removeCopy`). |
 | `Library ⇢ LoanPolicy` | Dépendance | Association : la politique est injectée et conservée | La politique est utilisée à chaque emprunt et à chaque renouvellement. |
 | `Library` → `Loan`, `Reservation`, `FineCalculator`, `Notifier`, `Clock` | Absentes | Associations | La façade doit retrouver l'emprunt actif d'un exemplaire, la plus ancienne réservation d'un livre et la date du jour. Les dépendances sont injectées pour être remplacées dans les tests (mock, `MutableClock`). |

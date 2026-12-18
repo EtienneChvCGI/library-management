@@ -102,8 +102,13 @@ public class Loan {
     /**
      * Sends the member a due-date reminder, or an overdue notice if {@code today} is after the due date.
      *
-     * @throws IllegalStateException if the loan is closed
+     * @throws IllegalArgumentException if an argument is null
+     * @throws IllegalStateException    if the loan is closed
+     * @deprecated The overdue notice does not state the fine due. Use
+     *             {@link #sendReminder(LocalDate, Notifier, FineCalculator)}, or better
+     *             {@link Library#sendReminders()}, which also skips loans whose copy is lost.
      */
+    @Deprecated
     public void sendReminder(LocalDate today, Notifier notifier) {
         Validation.requireNonNull(notifier, "Notifier");
         requireActive("reminded");
@@ -111,6 +116,34 @@ public class Loan {
         String message = isOverdue(today)
                 ? "Retard : « " + title + " » devait être rendu le " + dueDate + "."
                 : "Rappel : « " + title + " » est à rendre au plus tard le " + dueDate + ".";
+        notifier.send(member, message);
+    }
+
+    /**
+     * Sends the member a due-date reminder, or an overdue notice if {@code today} is after the due date.
+     * The overdue notice also states the fine already due on {@code today}, computed by {@code calculator}
+     * from the number of days late. No {@link Fine} is created and the loan is left unchanged.
+     *
+     * @param today      the date of the reminder
+     * @param notifier   the channel used to reach the member
+     * @param calculator computes the fine due for the days late
+     * @throws IllegalArgumentException if an argument is null
+     * @throws IllegalStateException    if the loan is closed
+     */
+    public void sendReminder(LocalDate today, Notifier notifier, FineCalculator calculator) {
+        Validation.requireNonNull(today, "Date");
+        Validation.requireNonNull(notifier, "Notifier");
+        Validation.requireNonNull(calculator, "Fine calculator");
+        requireActive("reminded");
+        String title = copy.getBook().getTitle();
+        String message;
+        if (isOverdue(today)) {
+            BigDecimal amountDue = calculator.compute(daysLate(today));
+            message = "Retard : « " + title + " » devait être rendu le " + dueDate
+                    + ". Amende due à ce jour : " + amountDue.toPlainString() + ".";
+        } else {
+            message = "Rappel : « " + title + " » est à rendre au plus tard le " + dueDate + ".";
+        }
         notifier.send(member, message);
     }
 
@@ -128,8 +161,7 @@ public class Loan {
         if (returnDate.isBefore(borrowedAt)) {
             throw new IllegalArgumentException("Return date " + returnDate + " is before borrow date " + borrowedAt);
         }
-        long daysLate = Math.max(0, ChronoUnit.DAYS.between(dueDate, returnDate));
-        BigDecimal amount = calculator.compute(daysLate);
+        BigDecimal amount = calculator.compute(daysLate(returnDate));
         copy.markReturned();
         member.removeBorrowedBook(copy.getBook());
         returnedAt = returnDate;
@@ -137,6 +169,11 @@ public class Loan {
         if (amount.signum() > 0) {
             fine = new Fine(id + "-F", amount);
         }
+    }
+
+    /** Number of days between the due date and {@code date}, or 0 if {@code date} is not after the due date. */
+    private long daysLate(LocalDate date) {
+        return Math.max(0, ChronoUnit.DAYS.between(dueDate, date));
     }
 
     private void requireActive(String action) {

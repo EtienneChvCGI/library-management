@@ -18,7 +18,7 @@ import java.util.Optional;
 public class Library {
 
     /** Reminders are sent from this many days before the due date. */
-    public static final int REMINDER_DAYS_BEFORE_DUE = 2;
+    public static final int REMINDER_DAYS_BEFORE_DUE = 3;
 
     private final String name;
     private final LoanPolicy policy;
@@ -182,17 +182,20 @@ public class Library {
     }
 
     /**
-     * Sends a reminder for every active loan that is overdue or due within
-     * {@link #REMINDER_DAYS_BEFORE_DUE} days.
+     * Sends one message for every active loan that is overdue or due within
+     * {@link #REMINDER_DAYS_BEFORE_DUE} days: a reminder, or an overdue notice stating the fine
+     * already due today (computed by the injected fine calculator). Loans whose copy is
+     * {@link CopyStatus#LOST} are skipped. No fine is created and no loan is changed.
      *
-     * @return the number of reminders sent
+     * @return the number of messages sent
      */
     public int sendReminders() {
         LocalDate today = today();
         List<Loan> due = getActiveLoans().stream()
+                .filter(loan -> loan.getCopy().getStatus() != CopyStatus.LOST)
                 .filter(loan -> !today.isBefore(loan.getDueDate().minusDays(REMINDER_DAYS_BEFORE_DUE)))
                 .toList();
-        due.forEach(loan -> loan.sendReminder(today, notifier));
+        due.forEach(loan -> loan.sendReminder(today, notifier, fineCalculator));
         return due.size();
     }
 

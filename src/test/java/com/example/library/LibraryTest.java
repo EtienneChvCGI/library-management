@@ -7,6 +7,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -22,6 +23,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.*;
@@ -496,11 +498,12 @@ class LibraryTest {
         @ParameterizedTest(name = "[{index}] {0} days after borrowing: {1} reminder(s)")
         @CsvSource({
                 "0,  0",
-                "11, 0",   // due in 3 days
+                "10, 0",   // due in 4 days
+                "11, 1",   // due in 3 days
                 "12, 1",   // due in 2 days
                 "14, 1"    // due today
         })
-        void reminderIsSentFromTwoDaysBeforeTheDueDate(int days, int expected) {
+        void reminderIsSentFromThreeDaysBeforeTheDueDate(int days, int expected) {
             library.borrow("978-0134685991", "M1");
             clock.advanceDays(days);
 
@@ -531,6 +534,352 @@ class LibraryTest {
 
             assertEquals(0, library.sendReminders());
             verifyNoInteractions(notifier);
+        }
+    }
+
+    // =====================================================================
+    // Due-date reminders with the fine already due (docs/specs/rappel-echeance.md)
+    // =====================================================================
+
+    @Nested
+    class DueReminders {
+
+        private static final String ISBN = "978-0134685991";
+
+        @Mock
+        private FineCalculator mockedCalculator;
+
+        private String overdueNotice(LocalDate dueDate, String amount) {
+            return "Retard : « Effective Java » devait être rendu le " + dueDate
+                    + ". Amende due à ce jour : " + amount + ".";
+        }
+
+        private String reminder(LocalDate dueDate) {
+            return "Rappel : « Effective Java » est à rendre au plus tard le " + dueDate + ".";
+        }
+
+        // Criterion 12
+        @Test
+        void reminderWindowIsThreeDays() {
+            assertEquals(3, Library.REMINDER_DAYS_BEFORE_DUE);
+        }
+
+        // Criteria 1 and 2
+        @ParameterizedTest(name = "[{index}] due in {0} day(s): {1} message(s)")
+        @CsvSource({
+                "14, 0",   // borrow day
+                "4,  0",
+                "3,  1",
+                "2,  1",
+                "1,  1",
+                "0,  1"    // due today: isOverdue is strict
+        })
+        void reminderWindowBoundaries(int daysBeforeDue, int expected) {
+            library.borrow(ISBN, "M1");
+            clock.setToday(DUE.minusDays(daysBeforeDue));
+
+            assertEquals(expected, library.sendReminders());
+
+            verify(notifier, times(expected)).send(same(alice), eq(reminder(DUE)));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        // Criteria 3 and 4 (plus the 1-day boundary)
+        @ParameterizedTest(name = "[{index}] {0} day(s) late -> {1}")
+        @CsvSource({
+                "1,  0.20",
+                "3,  0.60",
+                "49, 9.80",
+                "50, 10.00",
+                "51, 10.00",
+                "60, 10.00"
+        })
+        void overdueNoticeStatesTheFineDueToday(int daysLate, String expectedAmount) {
+            library.borrow(ISBN, "M1");
+            clock.setToday(DUE.plusDays(daysLate));
+            ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+
+            assertEquals(1, library.sendReminders());
+
+            verify(notifier).send(same(alice), message.capture());
+            verifyNoMoreInteractions(notifier);
+            assertAll(
+                    () -> assertTrue(message.getValue().startsWith("Retard")),
+                    () -> assertTrue(message.getValue().contains("Effective Java")),
+                    () -> assertTrue(message.getValue().contains(DUE.toString())),
+                    () -> assertTrue(message.getValue().contains(expectedAmount)),
+                    () -> assertEquals(overdueNotice(DUE, expectedAmount), message.getValue()));
+        }
+
+        // Criterion 5
+        @Test
+        void mockedCalculatorGetsTheExactDaysLateAndItsAmountIsShownAsIs() {
+            Library mocked = new Library("M", LoanPolicy.standard(), mockedCalculator, notifier, clock);
+            mocked.addBook(TestBooks.book("isbn-0", "Effective Java", "Joshua Bloch", 2018));
+            mocked.registerMember(alice);
+            mocked.borrow("isbn-0", "M1");
+            clock.setToday(DUE.plusDays(3));
+            when(mockedCalculator.compute(3L)).thenReturn(new BigDecimal("1.234"));
+
+            assertEquals(1, mocked.sendReminders());
+
+            verify(mockedCalculator).compute(3L);
+            verifyNoMoreInteractions(mockedCalculator);
+            verify(notifier).send(same(alice), eq(overdueNotice(DUE, "1.234")));
+        }
+
+        // Edge case: calculator returning zero still sends the overdue notice
+        @Test
+        void overdueNoticeIsSentEvenWhenTheCalculatorReturnsZero() {
+            Library mocked = new Library("M", LoanPolicy.standard(), mockedCalculator, notifier, clock);
+            mocked.addBook(TestBooks.book("isbn-0", "Effective Java", "Joshua Bloch", 2018));
+            mocked.registerMember(alice);
+            Loan loan = mocked.borrow("isbn-0", "M1");
+            clock.setToday(DUE.plusDays(5));
+            when(mockedCalculator.compute(5L)).thenReturn(new BigDecimal("0.00"));
+
+            assertEquals(1, mocked.sendReminders());
+
+            verify(notifier).send(same(alice), eq(overdueNotice(DUE, "0.00")));
+            assertTrue(loan.getFine().isEmpty());
+        }
+
+        @Test
+        void reminderBeforeTheDueDateDoesNotCallTheCalculator() {
+            Library mocked = new Library("M", LoanPolicy.standard(), mockedCalculator, notifier, clock);
+            mocked.addBook(TestBooks.book("isbn-0", "Effective Java", "Joshua Bloch", 2018));
+            mocked.registerMember(alice);
+            mocked.borrow("isbn-0", "M1");
+            clock.setToday(DUE);
+
+            assertEquals(1, mocked.sendReminders());
+
+            verifyNoInteractions(mockedCalculator);
+            verify(notifier).send(same(alice), eq(reminder(DUE)));
+        }
+
+        // Criterion 6
+        @Test
+        void returnedLoanGetsNoMessageEvenLongAfterItsDueDate() {
+            library.borrow(ISBN, "M1");
+            clock.setToday(DUE.minusDays(1));
+            library.giveBack(copyIdOf(effectiveJava));
+            clock.setToday(DUE.plusDays(10));
+
+            assertEquals(0, library.sendReminders());
+            verifyNoInteractions(notifier);
+        }
+
+        // Criterion 7
+        @ParameterizedTest(name = "[{index}] lost copy, {0} day(s) relative to the due date")
+        @ValueSource(ints = {-2, 0, 5})
+        void activeLoanWhoseCopyIsLostIsSkippedAndNotCounted(int offset) {
+            Loan loan = library.borrow(ISBN, "M1");
+            loan.getCopy().markLost();
+            clock.setToday(DUE.plusDays(offset));
+
+            assertEquals(0, library.sendReminders());
+
+            verifyNoInteractions(notifier);
+            assertEquals(LoanStatus.ACTIVE, loan.getStatus());
+        }
+
+        @Test
+        void lostCopyDoesNotHideTheOtherLoansOfTheMember() {
+            Loan lost = library.borrow(ISBN, "M1");
+            library.borrow("978-0132350884", "M1");
+            lost.getCopy().markLost();
+            clock.setToday(DUE.plusDays(1));
+
+            assertEquals(1, library.sendReminders());
+
+            verify(notifier).send(same(alice), contains("Clean Code"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        // Criterion 8
+        @Test
+        void onlyTheReminderAndTheOverdueLoansAreNotified() {
+            library.borrow(ISBN, "M2");                                     // Sam: due day 14
+            library.borrow("978-0321336781", "M3");                         // Paul: returned below
+            library.giveBack(copyIdOf(puzzlers));
+            clock.advanceDays(3);
+            library.borrow("978-0132350884", "M1");                         // Alice: due day 17
+            clock.advanceDays(7);
+            library.borrow("978-2070360024", "M1");                         // Alice: due day 24
+            clock.setToday(DUE.plusDays(1));                                // day 15
+
+            assertEquals(2, library.sendReminders());
+
+            verify(notifier).send(same(sam), eq(overdueNotice(DUE, "0.20")));
+            verify(notifier).send(same(alice), startsWith("Rappel : « Clean Code »"));
+            verify(notifier, times(2)).send(any(), any());
+            verifyNoMoreInteractions(notifier);
+        }
+
+        @Test
+        void oneMessagePerLoanForAMemberWithSeveralLoans() {
+            library.borrow(ISBN, "M1");
+            library.borrow("978-0132350884", "M1");
+            clock.setToday(DUE.minusDays(1));
+
+            assertEquals(2, library.sendReminders());
+
+            verify(notifier).send(same(alice), contains("Effective Java"));
+            verify(notifier).send(same(alice), contains("Clean Code"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        // Criterion 9
+        @Test
+        void twoCallsOnTheSameDayEachSendTheirMessages() {
+            library.borrow(ISBN, "M1");
+            clock.setToday(DUE.plusDays(3));
+
+            assertEquals(1, library.sendReminders());
+            assertEquals(1, library.sendReminders());
+
+            verify(notifier, times(2)).send(same(alice), eq(overdueNotice(DUE, "0.60")));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        // Criterion 10
+        @ParameterizedTest(name = "[{index}] {0} day(s) relative to the due date")
+        @ValueSource(ints = {-3, 0, 3, 60})
+        void sendingRemindersChangesNoState(int offset) {
+            Loan loan = library.borrow(ISBN, "M1");
+            clock.setToday(DUE.plusDays(offset));
+
+            library.sendReminders();
+
+            assertAll(
+                    () -> assertTrue(loan.getFine().isEmpty()),
+                    () -> assertEquals(0, alice.unpaidFines().compareTo(BigDecimal.ZERO)),
+                    () -> assertEquals(LoanStatus.ACTIVE, loan.getStatus()),
+                    () -> assertEquals(DUE, loan.getDueDate()),
+                    () -> assertEquals(0, loan.getRenewals()),
+                    () -> assertNull(loan.getReturnedAt()),
+                    () -> assertEquals(CopyStatus.BORROWED, loan.getCopy().getStatus()),
+                    () -> assertEquals(List.of(loan), library.getActiveLoans()));
+        }
+
+        // Criterion 11
+        @Test
+        void timePassingMovesALoanFromNothingToReminderToOverdueNotice() {
+            library.borrow(ISBN, "M1");
+            clock.advanceDays(10);                                          // due in 4 days
+
+            assertEquals(0, library.sendReminders());
+            verifyNoInteractions(notifier);
+
+            clock.advanceDays(1);                                           // due in 3 days
+            assertEquals(1, library.sendReminders());
+            verify(notifier).send(same(alice), eq(reminder(DUE)));
+
+            clock.advanceDays(5);                                           // 2 days late
+            assertEquals(1, library.sendReminders());
+            verify(notifier).send(same(alice), eq(overdueNotice(DUE, "0.40")));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        // Edge case: a renewed loan is judged on its new due date only
+        @Test
+        void renewedLoanUsesItsNewDueDate() {
+            library.borrow(ISBN, "M1");
+            clock.setToday(DUE);
+            library.renew(copyIdOf(effectiveJava));                         // now due DUE + 14
+            LocalDate newDue = DUE.plusDays(14);
+
+            clock.setToday(DUE.plusDays(1));                                // late for the old date only
+            assertEquals(0, library.sendReminders());
+
+            clock.setToday(newDue.minusDays(3));
+            assertEquals(1, library.sendReminders());
+            verify(notifier).send(same(alice), eq(reminder(newDue)));
+
+            clock.setToday(newDue.plusDays(1));
+            assertEquals(1, library.sendReminders());
+            verify(notifier).send(same(alice), eq(overdueNotice(newDue, "0.20")));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        // Edge case: no active loan
+        @Test
+        void noActiveLoanSendsNothing() {
+            assertEquals(0, library.sendReminders());
+            verifyNoInteractions(notifier);
+        }
+
+        // Edge case: an exception from the notifier is propagated
+        @Test
+        void notifierExceptionIsPropagated() {
+            library.borrow(ISBN, "M1");
+            clock.setToday(DUE);
+            doThrow(new IllegalStateException("SMTP down")).when(notifier).send(any(), any());
+
+            IllegalStateException e = assertThrows(IllegalStateException.class, () -> library.sendReminders());
+
+            assertEquals("SMTP down", e.getMessage());
+        }
+    }
+
+    // =====================================================================
+    // Progressive fine injected in the library (docs/specs/amende-progressive.md, criterion 8)
+    // =====================================================================
+
+    @Nested
+    class ProgressiveFines {
+
+        private Library progressive;
+
+        @BeforeEach
+        void setUpProgressiveLibrary() {
+            progressive = new Library("Progressive", LoanPolicy.standard(), new ProgressiveFineCalculator(),
+                    notifier, clock);
+            progressive.addBook(TestBooks.book("isbn-0", "Effective Java", "Joshua Bloch", 2018));
+            progressive.registerMember(alice);
+        }
+
+        @Test
+        void giveBackTenDaysLateCreatesAFineOf290() {
+            Loan loan = progressive.borrow("isbn-0", "M1");
+            clock.setToday(DUE.plusDays(10));
+
+            progressive.giveBack("isbn-0-1");
+
+            Fine fine = loan.getFine().orElseThrow();
+            assertAll(
+                    () -> assertEquals(new BigDecimal("2.90"), fine.getAmount()),
+                    () -> assertFalse(fine.isPaid()),
+                    () -> assertEquals(new BigDecimal("2.90"), alice.unpaidFines()),
+                    () -> assertEquals(LoanStatus.RETURNED, loan.getStatus()));
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void sendRemindersTenDaysLateStatesTheTieredFine() {
+            Loan loan = progressive.borrow("isbn-0", "M1");
+            clock.setToday(DUE.plusDays(10));
+            ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+
+            assertEquals(1, progressive.sendReminders());
+
+            verify(notifier).send(same(alice), message.capture());
+            verifyNoMoreInteractions(notifier);
+            assertTrue(message.getValue().contains("Amende due à ce jour : 2.90."));
+            assertTrue(loan.getFine().isEmpty());
+            assertEquals(0, alice.unpaidFines().compareTo(BigDecimal.ZERO));
+        }
+
+        @Test
+        void giveBackOnTheDueDateCreatesNoFine() {
+            Loan loan = progressive.borrow("isbn-0", "M1");
+            clock.setToday(DUE);
+
+            progressive.giveBack("isbn-0-1");
+
+            assertTrue(loan.getFine().isEmpty());
+            assertEquals(Money.ZERO, alice.unpaidFines());
         }
     }
 
