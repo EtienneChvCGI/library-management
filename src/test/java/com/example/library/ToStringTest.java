@@ -52,11 +52,11 @@ class ToStringTest {
         Book book = TestBooks.book("978-0134685991", "Effective Java", "Joshua Bloch", 2018);
         Reservation reservation = new Reservation("R1", sam, book, START, new RecordingNotifier());
 
-        assertTrue(reservation.toString().contains("active=true, fulfilledBy=null"));
+        assertTrue(reservation.toString().contains("status=WAITING, fulfilledBy=null"));
 
-        reservation.fulfill(book.getCopies().get(0));
+        reservation.fulfill(book.getCopies().get(0), START.atStartOfDay());
 
-        assertTrue(reservation.toString().contains("active=false, fulfilledBy=978-0134685991-1"));
+        assertTrue(reservation.toString().contains("status=READY, fulfilledBy=978-0134685991-1"));
     }
 
     @Test

@@ -10,6 +10,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.params.provider.EnumSource.Mode.EXCLUDE;
@@ -26,6 +27,7 @@ import static org.mockito.Mockito.*;
 class ReservationNotifierMockTest {
 
     private static final LocalDate CREATED_AT = LocalDate.of(2026, 1, 5);
+    private static final LocalDateTime NOW = CREATED_AT.atStartOfDay();
 
     @Mock
     private Notifier notifier;
@@ -47,7 +49,7 @@ class ReservationNotifierMockTest {
 
     @Test
     void fulfillNotifiesTheReservingMemberExactlyOnce() {
-        reservation.fulfill(copy);
+        reservation.fulfill(copy, NOW);
 
         verify(notifier, times(1)).send(same(alice), contains("Effective Java"));
         verifyNoMoreInteractions(notifier);
@@ -57,7 +59,7 @@ class ReservationNotifierMockTest {
     void notificationMessageNamesTheCopySetAside() {
         ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
 
-        reservation.fulfill(copy);
+        reservation.fulfill(copy, NOW);
 
         verify(notifier).send(same(alice), message.capture());
         assertTrue(message.getValue().contains(copy.getCopyId()));
@@ -69,12 +71,12 @@ class ReservationNotifierMockTest {
         BookCopy secondCopy = book.addCopy("978-0134685991-2");
         Reservation bobsReservation = new Reservation("R2", bob, book, CREATED_AT, notifier);
 
-        reservation.fulfill(copy);
+        reservation.fulfill(copy, NOW);
 
         verify(notifier).send(same(alice), any());
         verify(notifier, never()).send(same(bob), any());
 
-        bobsReservation.fulfill(secondCopy);
+        bobsReservation.fulfill(secondCopy, NOW);
 
         verify(notifier).send(same(bob), any());
         verify(notifier, times(2)).send(any(), any());
@@ -83,9 +85,9 @@ class ReservationNotifierMockTest {
     @Test
     void fulfillThenFailedSecondFulfillStillNotifiesOnlyOnce() {
         BookCopy secondCopy = book.addCopy("978-0134685991-2");
-        reservation.fulfill(copy);
+        reservation.fulfill(copy, NOW);
 
-        assertThrows(IllegalStateException.class, () -> reservation.fulfill(secondCopy));
+        assertThrows(IllegalStateException.class, () -> reservation.fulfill(secondCopy, NOW));
 
         verify(notifier, times(1)).send(any(), any());
     }
@@ -98,7 +100,7 @@ class ReservationNotifierMockTest {
         when(mockedCopy.getBook()).thenReturn(book);
         when(mockedCopy.getCopyId()).thenReturn("C-MOCK");
 
-        reservation.fulfill(mockedCopy);
+        reservation.fulfill(mockedCopy, NOW);
 
         verify(mockedCopy).markReserved();
         verify(notifier, times(1)).send(same(alice), contains("C-MOCK"));
@@ -110,7 +112,7 @@ class ReservationNotifierMockTest {
         when(mockedCopy.getBook()).thenReturn(book);
         doThrow(new IllegalStateException("not available")).when(mockedCopy).markReserved();
 
-        assertThrows(IllegalStateException.class, () -> reservation.fulfill(mockedCopy));
+        assertThrows(IllegalStateException.class, () -> reservation.fulfill(mockedCopy, NOW));
 
         assertTrue(reservation.isActive());
         verifyNoInteractions(notifier);
@@ -123,7 +125,7 @@ class ReservationNotifierMockTest {
         when(mockedCopy.getBook()).thenReturn(otherBook);
         when(mockedCopy.getCopyId()).thenReturn("C-OTHER");
 
-        assertThrows(IllegalArgumentException.class, () -> reservation.fulfill(mockedCopy));
+        assertThrows(IllegalArgumentException.class, () -> reservation.fulfill(mockedCopy, NOW));
 
         verify(mockedCopy, never()).markReserved();
         verifyNoInteractions(notifier);
@@ -156,7 +158,7 @@ class ReservationNotifierMockTest {
     void fulfillCancelledReservationDoesNotNotify() {
         reservation.cancel();
 
-        assertThrows(IllegalStateException.class, () -> reservation.fulfill(copy));
+        assertThrows(IllegalStateException.class, () -> reservation.fulfill(copy, NOW));
 
         verifyNoInteractions(notifier);
     }
@@ -166,14 +168,49 @@ class ReservationNotifierMockTest {
         BookCopy otherCopy = TestBooks.book("978-0132350884", "Clean Code", "Robert C. Martin", 2008)
                 .getCopies().get(0);
 
-        assertThrows(IllegalArgumentException.class, () -> reservation.fulfill(otherCopy));
+        assertThrows(IllegalArgumentException.class, () -> reservation.fulfill(otherCopy, NOW));
 
         verifyNoInteractions(notifier);
     }
 
     @Test
     void fulfillWithNullCopyDoesNotNotify() {
-        assertThrows(IllegalArgumentException.class, () -> reservation.fulfill(null));
+        assertThrows(IllegalArgumentException.class, () -> reservation.fulfill(null, NOW));
+
+        verifyNoInteractions(notifier);
+    }
+
+    // ---- pickup deadline and expiration (spec reservation-file-attente) ----
+
+    @Test
+    void fulfillMessageGivesThePickupDeadline() {                                  // CA2, R10
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+
+        reservation.fulfill(copy, NOW);
+
+        verify(notifier).send(same(alice), message.capture());
+        assertTrue(message.getValue().contains("2026-01-08T00:00"), message.getValue());
+    }
+
+    @Test
+    void expireNotifiesTheMemberOnceWithTheTitle() {                               // CA11, R9.2, R10
+        reservation.fulfill(copy, NOW);
+        clearInvocations(notifier);
+
+        reservation.expire(NOW.plus(Reservation.PICKUP_DELAY).plusMinutes(1));
+
+        verify(notifier, times(1)).send(same(alice), contains("Effective Java"));
+        verifyNoMoreInteractions(notifier);
+    }
+
+    @Test
+    void refusedExpireOrCollectDoesNotNotify() {                                   // C18
+        reservation.fulfill(copy, NOW);
+        clearInvocations(notifier);
+
+        assertThrows(IllegalStateException.class, () -> reservation.expire(NOW.plus(Reservation.PICKUP_DELAY)));
+        reservation.markCollected();
+        assertThrows(IllegalStateException.class, () -> reservation.expire(NOW.plusYears(1)));
 
         verifyNoInteractions(notifier);
     }
@@ -183,7 +220,7 @@ class ReservationNotifierMockTest {
     void fulfillWithUnavailableCopyDoesNotNotify(CopyStatus status) {
         BookCopyTest.bringTo(copy, status);
 
-        assertThrows(IllegalStateException.class, () -> reservation.fulfill(copy));
+        assertThrows(IllegalStateException.class, () -> reservation.fulfill(copy, NOW));
 
         verifyNoInteractions(notifier);
     }

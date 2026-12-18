@@ -7,7 +7,7 @@ Conventions du code :
 - `IllegalArgumentException` signale une donnée invalide ou introuvable, `IllegalStateException` une opération interdite dans l'état courant.
 - Les montants sont des `BigDecimal` arrondis à 2 décimales en `HALF_EVEN`, jamais des `double`.
 - Aucune classe ne redéfinit `equals` : les objets sont comparés par identité.
-- La date du jour vient d'une `java.time.Clock` injectée dans `Library`.
+- La date du jour (`today()`) et l'instant courant (`now()`) viennent d'une `java.time.Clock` injectée dans `Library`.
 - Les listes exposées sont non modifiables.
 
 ## 1. Diagramme du code final
@@ -36,9 +36,18 @@ classDiagram
         RESERVED
         LOST
     }
+    class ReservationStatus {
+        <<enumeration>>
+        WAITING
+        READY
+        COLLECTED
+        CANCELLED
+        EXPIRED
+    }
 
     class Library {
         +REMINDER_DAYS_BEFORE_DUE = 2$
+        +MAX_ACTIVE_RESERVATIONS = 3$
         -name : String
         +addBook(book)
         +registerMember(member)
@@ -48,7 +57,9 @@ classDiagram
         +reserve(isbn, memberId) Reservation
         +search(criteria) List~Book~
         +sendReminders() int
+        +expireReservations() int
         +today() LocalDate
+        +now() LocalDateTime
     }
     class Librarian {
         -id : String
@@ -174,9 +185,15 @@ classDiagram
     class Reservation {
         -id : String
         -createdAt : LocalDate
-        -active : boolean
+        -status : ReservationStatus
+        -readyAt : LocalDateTime
+        -pickupDeadline : LocalDateTime
+        +PICKUP_DELAY = 72h$
         +cancel()
-        +fulfill(copy)
+        +fulfill(copy, now)
+        +expire(now)
+        +isExpiredAt(now) boolean
+        +getStatus() ReservationStatus
         +isFulfilled() boolean
     }
 
@@ -209,6 +226,7 @@ classDiagram
     Reservation "*" --> "1" Member : réserve
     Reservation "*" --> "1" Book : porte sur
     Reservation --> Notifier : notifie
+    Reservation --> ReservationStatus
 
     FineCalculator <|.. StandardFineCalculator
     Notifier <|.. EmailNotifier
@@ -225,6 +243,7 @@ classDiagram
 | `MembershipType` | REGULAR, STUDENT, PREMIUM | Type d'un membre, fixé par sa sous-classe |
 | `LoanStatus` | ACTIVE, RETURNED, OVERDUE, LOST | Statut d'un emprunt. Seuls ACTIVE et RETURNED sont utilisés. |
 | `CopyStatus` | AVAILABLE, BORROWED, RESERVED, LOST | Statut d'un exemplaire |
+| `ReservationStatus` | WAITING, READY, COLLECTED, CANCELLED, EXPIRED | Statut d'une réservation. Transitions : WAITING → READY ou CANCELLED, READY → COLLECTED ou EXPIRED. COLLECTED, CANCELLED et EXPIRED sont finaux. |
 
 ### 2.2 Catalogue
 
@@ -260,13 +279,13 @@ classDiagram
 |---|---|---|
 | `Notifier` (interface) | Envoi d'un message à un membre | `send(member, message)`. L'implémentation est toujours injectée. |
 | `EmailNotifier` | E-mail simulé (`smtpHost`) | Écrit le message sur `System.out`, ou sur un `PrintStream` fourni. N'envoie rien. |
-| `Reservation` | Réservation d'un livre par un membre | Elle est active jusqu'à `cancel()` ou `fulfill(copy)`. `fulfill(copy)` exige un exemplaire AVAILABLE du même livre ; elle le passe à RESERVED et notifie le membre. Les deux méthodes lèvent une ISE si la réservation n'est plus active. |
+| `Reservation` | Réservation d'un livre par un membre (`status` : `ReservationStatus`) | Elle naît WAITING. `isActive()` est vrai seulement en WAITING (file d'attente) ; `isFulfilled()` est vrai dès qu'un exemplaire a été mis de côté, même s'il a ensuite été retiré ou si la réservation a expiré. `fulfill(copy, now)` exige le statut WAITING et un exemplaire AVAILABLE du même livre : elle le passe à RESERVED, passe à READY avec `readyAt = now` et `pickupDeadline = now + PICKUP_DELAY` (72 h), puis notifie le membre. `isExpiredAt(now)` est vrai pour une réservation READY quand `now` est strictement après l'échéance (le retrait à l'échéance exacte reste permis). `expire(now)` passe une réservation READY dont l'échéance est dépassée à EXPIRED et notifie le membre ; l'exemplaire est laissé à `Library`. `cancel()` n'est possible que depuis WAITING. Le passage à COLLECTED est fait par `Library.borrow` (méthode package-private `markCollected`). Toute transition interdite lève une ISE. |
 
 ### 2.6 Façade
 
 | Classe | Rôle | Points clés |
 |---|---|---|
-| `Library` | Point d'entrée : `name`, `LoanPolicy`, `FineCalculator`, `Notifier` et `Clock` injectés | Le catalogue est indexé par ISBN et les membres par id, sans doublons. `borrow` vérifie le livre et le membre, les amendes impayées, la limite d'emprunts et la disponibilité, et sert d'abord l'exemplaire mis de côté pour le membre. `giveBack` clôt l'emprunt (avec une amende en cas de retard) et attribue l'exemplaire à la plus ancienne réservation active. `renew` est refusé si le livre a une réservation active. `reserve` n'est possible que si aucun exemplaire n'est disponible, et si le membre ne détient pas déjà le livre, ne l'attend pas déjà et n'a pas d'exemplaire mis de côté. `sendReminders` traite les emprunts en retard ou dont l'échéance tombe dans les 2 jours. |
+| `Library` | Point d'entrée : `name`, `LoanPolicy`, `FineCalculator`, `Notifier` et `Clock` injectés | Le catalogue est indexé par ISBN et les membres par id, sans doublons. `today()` et `now()` lisent la `Clock`. `borrow`, `reserve`, `giveBack` et `renew` appellent d'abord `expireReservations()`, juste après les contrôles qui lèvent une IAE. `borrow` vérifie ensuite les amendes impayées, la limite d'emprunts et la disponibilité, sert d'abord l'exemplaire mis de côté par une réservation READY du membre et passe cette réservation à COLLECTED. `giveBack` clôt l'emprunt (avec une amende en cas de retard) et attribue l'exemplaire à la plus ancienne réservation WAITING du livre. `renew` est refusé seulement si le livre a une réservation WAITING (une READY ne bloque pas). `reserve` n'est possible que si aucun exemplaire n'est disponible, si le membre ne détient pas déjà le livre, ne l'attend pas déjà et n'a pas d'exemplaire mis de côté ; vérifiée après ces refus, la limite `MAX_ACTIVE_RESERVATIONS` (3 réservations WAITING ou READY, tous livres confondus) s'applique. `expireReservations()` fait expirer, dans l'ordre de création, les réservations READY dont l'échéance est strictement dépassée, libère l'exemplaire encore RESERVED et le donne à la réservation WAITING suivante (échéance calculée à partir de l'instant de traitement) ; elle renvoie le nombre d'expirations. `sendReminders` traite les emprunts en retard ou dont l'échéance tombe dans les 2 jours. |
 | `Librarian` | Bibliothécaire (`id`, `name`) | S'inscrit auprès de sa bibliothèque. `addCopy(book)` génère l'id `<isbn>-<n>`, unique dans toute la bibliothèque, et sert une réservation en attente. `removeCopy(copyId)` ne retire qu'un exemplaire AVAILABLE ou LOST. `collectFine(fine)` encaisse une amende de sa bibliothèque ; `getCollectedFines()` renvoie le total encaissé. |
 | `SearchCriteria` (record) | Critères de recherche | `any().withTitle(..).withAuthor(..).withCategory(..).onlyAvailable()`. Les filtres ignorent la casse, et un filtre absent accepte tout. |
 
@@ -302,6 +321,7 @@ classDiagram
 | `Reservation` → `Member` (réserve) | Association | * — 1 | Reservation → Member | Champ `member` |
 | `Reservation` → `Book` (porte sur) | Association | * — 1 | Reservation → Book | Champ `book` |
 | `Reservation` → `Notifier` | Association | * — 1 | Reservation → Notifier | Injecté par le constructeur |
+| `Reservation` → `ReservationStatus` | Association | * — 1 | Reservation → ReservationStatus | Champ `status` |
 | `Library` ⇢ `SearchCriteria` | Dépendance | — | — | Paramètre de `search` |
 
 ## 4. Écarts par rapport au diagramme d'origine
@@ -312,21 +332,26 @@ classDiagram
 |---|---|---|---|
 | **`RegularMember` ajoutée** | `Member` est abstraite avec 2 sous-classes, alors que `MembershipType.REGULAR` existe. | 3 sous-classes | Sans cette classe, aucun membre ne peut avoir le type REGULAR, puisque `Member` est abstraite. Elle a été ajoutée à la demande, avec une limite de 3 emprunts. |
 | `SearchCriteria` ajouté | `search(criteria)` sans type | Record immuable avec des méthodes `with…` | Donne un type au paramètre et rend la recherche combinable et testable. |
+| **`ReservationStatus` ajoutée** | Absente : 3 énumérations, `Reservation` n'a qu'un booléen `active` | 4 énumérations | Distingue une réservation en attente, disponible (exemplaire mis de côté), retirée, annulée ou expirée. Corrige le bug où une réservation déjà retirée donnait encore droit à un exemplaire mis de côté pour un autre membre. |
 | `Money`, `Validation`, `LibraryApp` | Absentes | Classes techniques | Évitent de dupliquer l'arrondi et la validation, et fournissent la démonstration. Elles ne font pas partie du modèle métier. |
 
 ### 4.2 Attributs et méthodes
 
 | Écart | Diagramme d'origine | Code | Justification |
 |---|---|---|---|
-| **`Library.reserve(isbn, memberId)`** | Absente : aucune classe ne crée de `Reservation` | Méthode de la façade | Sans elle, le cycle de réservation n'a pas de point d'entrée. Elle centralise aussi les règles : aucun exemplaire disponible, pas de doublon, livre non détenu, pas d'exemplaire déjà mis de côté. |
-| `Library.renew(copyId)` | Absente | Renouvellement par la façade | Applique la règle « renouvellement refusé quand une réservation existe », que `Loan` ne peut pas vérifier seule. |
-| `Library.sendReminders()`, `today()`, `findBook`, `findMember`, accesseurs | Absents | Ajoutés | Rappels d'échéance, date issue de la `Clock`, consultation pour les tests et la démo. |
+| **`Library.reserve(isbn, memberId)`** | Absente : aucune classe ne crée de `Reservation` | Méthode de la façade | Sans elle, le cycle de réservation n'a pas de point d'entrée. Elle centralise aussi les règles : aucun exemplaire disponible, pas de doublon, livre non détenu, pas d'exemplaire déjà mis de côté, au plus `MAX_ACTIVE_RESERVATIONS` (3) réservations WAITING ou READY par membre. |
+| `Library.renew(copyId)` | Absente | Renouvellement par la façade | Applique la règle « renouvellement refusé quand une réservation en attente (WAITING) existe », que `Loan` ne peut pas vérifier seule. |
+| `Library.sendReminders()`, `today()`, `now()`, `findBook`, `findMember`, accesseurs | Absents | Ajoutés | Rappels d'échéance, date et instant issus de la `Clock`, consultation pour les tests et la démo. |
+| `Library.expireReservations()`, `MAX_ACTIVE_RESERVATIONS` | Absents | Ajoutés | Délai de retrait de 72 h et limite de 3 réservations actives par membre : un exemplaire non retiré à temps repasse à la file d'attente, et un membre ne peut pas bloquer trop de livres. |
+| `Reservation.active` | `active : boolean` | `status : ReservationStatus` | Un booléen ne distingue pas une réservation disponible, retirée, annulée ou expirée (voir section 4.1). |
+| `Reservation.fulfill(copy, now)` | `fulfill(copy)` | Instant ajouté en paramètre | L'instant fixe l'échéance de retrait (`now + PICKUP_DELAY`) sans que la réservation lise une horloge. |
+| `Reservation.expire(now)`, `isExpiredAt(now)`, `getReadyAt()`, `getPickupDeadline()`, `PICKUP_DELAY` | Absents | Ajoutés | Gèrent le retrait sous 72 h : instant de mise de côté, échéance, test d'expiration (borne stricte) et expiration avec notification du membre. |
 | Montants en `BigDecimal` | `double` (`Fine.amount`, `unpaidFines`, `compute`, `ratePerDay`, `cap`) | `BigDecimal` | Pas d'erreur d'arrondi binaire. Montants à 2 décimales en HALF_EVEN. |
 | `Loan.renew(today)`, `isOverdue(date)`, `close(returnDate, calculator)` | Sans paramètre | Date et calculateur en paramètre | Le temps vient de la `Clock` de `Library`, ce qui rend les tests déterministes. Le calculateur est injecté plutôt que codé en dur. |
 | `Loan.sendReminder(today, notifier)` | Absente : seule la dépendance `Loan ⇢ Notifier` figure | Ajoutée | Réalise cette dépendance. |
 | `BookCopy.markReserved()`, `releaseReservation()` | Absentes | Ajoutées | Le statut RESERVED n'avait aucune transition dans le diagramme. |
 | `Book.addCopy(copyId)` | Absente | Ajoutée | Le livre crée ses exemplaires, ce qui réalise la composition. |
-| `Reservation.isFulfilled()`, `getFulfilledBy()` | Absentes | Ajoutées | Distinguent une réservation annulée d'une réservation satisfaite, et retrouvent l'exemplaire mis de côté. |
+| `Reservation.isFulfilled()`, `getFulfilledBy()` | Absentes | Ajoutées | `isFulfilled()` est vrai dès qu'un exemplaire a été mis de côté, même si la réservation a ensuite été retirée (COLLECTED) ou a expiré ; `getFulfilledBy()` retrouve cet exemplaire. Le statut exact est donné par `getStatus()`. |
 | `Librarian.getCollectedFines()` | Absente | Ajoutée | Total des amendes encaissées. |
 | `LoanPolicy.standard()`, règle des amendes dans `canBorrow` | Absentes | Ajoutées | Politique par défaut ; un membre qui a une amende impayée ne peut pas emprunter. |
 | `LoanStatus.OVERDUE` et `LOST` | Présents | Présents mais jamais utilisés | Le retard est calculé à la demande par `isOverdue(date)` au lieu d'être stocké. La perte d'un emprunt n'est pas encore gérée. |
@@ -341,5 +366,6 @@ classDiagram
 | `Library ⇢ LoanPolicy` | Dépendance | Association : la politique est injectée et conservée | La politique est utilisée à chaque emprunt et à chaque renouvellement. |
 | `Library` → `Loan`, `Reservation`, `FineCalculator`, `Notifier`, `Clock` | Absentes | Associations | La façade doit retrouver l'emprunt actif d'un exemplaire, la plus ancienne réservation d'un livre et la date du jour. Les dépendances sont injectées pour être remplacées dans les tests (mock, `MutableClock`). |
 | `Reservation → Notifier` | Absente | Injecté par le constructeur | `fulfill` notifie le membre ; le notifier est injecté là où il est utilisé. |
+| `Reservation → ReservationStatus` | Absente (l'énumération n'existe pas) | Champ `status` | Remplace le booléen `active` (voir section 4.1). |
 | `Loan → LoanPolicy` | Absente | Champ de `Loan` | Nécessaire pour `loanDays` et `maxRenewals` dans `renew`. |
 | Héritage de `Member` | 2 sous-classes | 3 sous-classes | Voir `RegularMember` (section 4.1). |

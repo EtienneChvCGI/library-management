@@ -2,6 +2,7 @@ package com.example.library;
 
 import java.time.Clock;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -13,12 +14,16 @@ import java.util.Optional;
  * Library facade: catalogue, members, loans and reservations.
  *
  * <p>Collaborators are injected: the loan policy, the fine calculator, the notifier used for
- * reservations and reminders, and the clock that gives "today".
+ * reservations and reminders, and the clock that gives "today" ({@link #today()}) and the current
+ * moment ({@link #now()}).
  */
 public class Library {
 
     /** Reminders are sent from this many days before the due date. */
     public static final int REMINDER_DAYS_BEFORE_DUE = 2;
+
+    /** Maximum number of WAITING or READY reservations a member may have, all books together. */
+    public static final int MAX_ACTIVE_RESERVATIONS = 3;
 
     private final String name;
     private final LoanPolicy policy;
@@ -53,6 +58,15 @@ public class Library {
     /** Today's date according to the injected clock. */
     public LocalDate today() {
         return LocalDate.now(clock);
+    }
+
+    /**
+     * The current moment according to the injected clock, in the clock's zone.
+     *
+     * @return {@code LocalDateTime.now(clock)}
+     */
+    public LocalDateTime now() {
+        return LocalDateTime.now(clock);
     }
 
     // ---- catalogue and members ----
@@ -119,7 +133,8 @@ public class Library {
 
     /**
      * Lends a copy of the book to the member, due {@code loanDays} after today.
-     * A copy set aside for this member by a fulfilled reservation is used first.
+     * Expired reservations are processed first (see {@link #expireReservations()}). A copy set aside
+     * for this member by a READY reservation is used first, and that reservation becomes COLLECTED.
      *
      * @throws IllegalArgumentException if the ISBN or the member is unknown
      * @throws IllegalStateException    if the member has unpaid fines, has reached their loan limit,
@@ -128,6 +143,7 @@ public class Library {
     public Loan borrow(String isbn, String memberId) {
         Book book = requireBook(isbn);
         Member member = requireMember(memberId);
+        expireReservations();
         if (member.unpaidFines().signum() > 0) {
             throw new IllegalStateException(member.getName() + " has unpaid fines: " + member.unpaidFines());
         }
@@ -135,20 +151,23 @@ public class Library {
             throw new IllegalStateException(member.getName() + " has reached the loan limit of "
                     + Math.min(policy.getMaxLoans(), member.maxLoans()) + " books");
         }
-        BookCopy copy = copySetAsideFor(member, book)
+        Optional<Reservation> ready = readyReservationOf(member, book);
+        BookCopy copy = ready.map(r -> r.getFulfilledBy().orElseThrow())
                 .or(() -> book.getCopies().stream().filter(c -> c.getStatus() == CopyStatus.AVAILABLE).findFirst())
                 .orElseThrow(() -> new IllegalStateException("No copy of " + isbn + " is available; reserve it instead"));
-        if (copy.getStatus() == CopyStatus.RESERVED) {
+        if (ready.isPresent()) {
             copy.releaseReservation();
         }
         Loan loan = new Loan("L" + nextLoanNumber++, copy, member, today(), policy);
         loans.add(loan);
+        ready.ifPresent(Reservation::markCollected);
         return loan;
     }
 
     /**
      * Records the return of a copy today. A late return creates a fine. The copy then goes to
-     * the oldest active reservation of the book, if any, whose member is notified.
+     * the oldest WAITING reservation of the book, if any, whose member is notified.
+     * Expired reservations are processed first (see {@link #expireReservations()}).
      *
      * @return the closed loan
      * @throws IllegalArgumentException if no copy has this id
@@ -156,6 +175,7 @@ public class Library {
      */
     public Loan giveBack(String copyId) {
         BookCopy copy = requireCopy(copyId);
+        expireReservations();
         Loan loan = requireActiveLoan(copy);
         loan.close(today(), fineCalculator);
         copyBecameAvailable(copy);
@@ -163,15 +183,18 @@ public class Library {
     }
 
     /**
-     * Renews the loan of a copy today, unless someone is waiting for the book.
+     * Renews the loan of a copy today, unless someone is waiting for the book (a WAITING reservation;
+     * READY reservations do not block). Expired reservations are processed first
+     * (see {@link #expireReservations()}).
      *
      * @return the renewed loan
      * @throws IllegalArgumentException if no copy has this id
-     * @throws IllegalStateException    if the copy is not on loan, the book has an active reservation,
+     * @throws IllegalStateException    if the copy is not on loan, the book has a WAITING reservation,
      *                                  or the loan itself refuses (overdue, or no renewal left)
      */
     public Loan renew(String copyId) {
         BookCopy copy = requireCopy(copyId);
+        expireReservations();
         Loan loan = requireActiveLoan(copy);
         if (reservations.stream().anyMatch(r -> r.isActive() && r.getBook() == copy.getBook())) {
             throw new IllegalStateException("Book " + copy.getBook().getIsbn()
@@ -200,14 +223,17 @@ public class Library {
 
     /**
      * Puts the member on the waiting list of a book that has no available copy.
+     * Expired reservations are processed first (see {@link #expireReservations()}).
      *
      * @throws IllegalArgumentException if the ISBN or the member is unknown
      * @throws IllegalStateException    if a copy is available, or the member already holds the book,
-     *                                  already waits for it, or already has a copy set aside
+     *                                  already waits for it, already has a copy set aside, or already has
+     *                                  {@link #MAX_ACTIVE_RESERVATIONS} WAITING or READY reservations
      */
     public Reservation reserve(String isbn, String memberId) {
         Book book = requireBook(isbn);
         Member member = requireMember(memberId);
+        expireReservations();
         if (book.availableCopies() > 0) {
             throw new IllegalStateException("A copy of " + isbn + " is available; borrow it instead");
         }
@@ -216,12 +242,46 @@ public class Library {
         }
         boolean alreadyWaiting = reservations.stream()
                 .anyMatch(r -> r.isActive() && r.getMember() == member && r.getBook() == book);
-        if (alreadyWaiting || copySetAsideFor(member, book).isPresent()) {
+        if (alreadyWaiting || readyReservationOf(member, book).isPresent()) {
             throw new IllegalStateException(member.getName() + " has already reserved " + isbn);
+        }
+        long activeReservations = reservations.stream()
+                .filter(r -> r.getMember() == member)
+                .filter(r -> r.getStatus() == ReservationStatus.WAITING || r.getStatus() == ReservationStatus.READY)
+                .count();
+        if (activeReservations >= MAX_ACTIVE_RESERVATIONS) {
+            throw new IllegalStateException(member.getName() + " has reached the limit of "
+                    + MAX_ACTIVE_RESERVATIONS + " active reservations");
         }
         Reservation reservation = new Reservation("R" + nextReservationNumber++, member, book, today(), notifier);
         reservations.add(reservation);
         return reservation;
+    }
+
+    /**
+     * Expires every READY reservation whose pickup deadline is strictly before {@link #now()},
+     * in creation order. Each member concerned is notified. A copy that is still set aside is released
+     * and goes to the next WAITING reservation of its book, whose pickup deadline starts now; with nobody
+     * waiting, it stays available. A copy that is no longer RESERVED (for example lost) is left unchanged.
+     *
+     * <p>{@link #borrow}, {@link #reserve}, {@link #giveBack} and {@link #renew} call this method first.
+     *
+     * @return the number of reservations that expired
+     */
+    public int expireReservations() {
+        LocalDateTime now = now();
+        List<Reservation> expired = reservations.stream().filter(r -> r.isExpiredAt(now)).toList();
+        for (Reservation reservation : expired) {
+            reservation.expire(now);
+            BookCopy copy = reservation.getFulfilledBy().orElseThrow();
+            boolean heldByAnother = reservations.stream()
+                    .anyMatch(r -> r.getStatus() == ReservationStatus.READY && r.getFulfilledBy().orElse(null) == copy);
+            if (copy.getStatus() == CopyStatus.RESERVED && !heldByAnother) {
+                copy.releaseReservation();
+                copyBecameAvailable(copy, now);
+            }
+        }
+        return expired.size();
     }
 
     // ---- used by Librarian ----
@@ -265,15 +325,19 @@ public class Library {
         return found.get(0);
     }
 
-    /** Gives an available copy to the oldest active reservation of its book, if any. */
+    /** Gives an available copy to the oldest WAITING reservation of its book, if any, as of {@link #now()}. */
     void copyBecameAvailable(BookCopy copy) {
+        copyBecameAvailable(copy, now());
+    }
+
+    private void copyBecameAvailable(BookCopy copy, LocalDateTime now) {
         if (copy.getStatus() != CopyStatus.AVAILABLE) {
             return;
         }
         reservations.stream()
                 .filter(r -> r.isActive() && r.getBook() == copy.getBook())
                 .findFirst()
-                .ifPresent(r -> r.fulfill(copy));
+                .ifPresent(r -> r.fulfill(copy, now));
     }
 
     // ---- helpers ----
@@ -293,12 +357,14 @@ public class Library {
                 .orElseThrow(() -> new IllegalStateException("Copy " + copy.getCopyId() + " is not on loan"));
     }
 
-    /** The copy of the book still set aside for the member by a fulfilled reservation. */
-    private Optional<BookCopy> copySetAsideFor(Member member, Book book) {
+    /**
+     * The READY reservation of the member for the book, whose copy is still set aside for them.
+     * COLLECTED and EXPIRED reservations give no right to a copy.
+     */
+    private Optional<Reservation> readyReservationOf(Member member, Book book) {
         return reservations.stream()
-                .filter(r -> r.isFulfilled() && r.getMember() == member && r.getBook() == book)
-                .map(r -> r.getFulfilledBy().orElseThrow())
-                .filter(copy -> copy.getStatus() == CopyStatus.RESERVED)
+                .filter(r -> r.getStatus() == ReservationStatus.READY && r.getMember() == member && r.getBook() == book)
+                .filter(r -> r.getFulfilledBy().orElseThrow().getStatus() == CopyStatus.RESERVED)
                 .findFirst();
     }
 }

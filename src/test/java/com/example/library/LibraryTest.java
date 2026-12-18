@@ -7,6 +7,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -16,6 +17,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 
@@ -74,6 +76,28 @@ class LibraryTest {
 
     private static String copyIdOf(Book book) {
         return book.getCopies().get(0).getCopyId();
+    }
+
+    // ---- fixtures of the reservation queue / pickup deadline feature ----
+
+    private static final String EJ = "978-0134685991";
+    private static final LocalDateTime READY_AT = START.atStartOfDay();                    // 2026-01-05T00:00
+    private static final LocalDateTime PICKUP_DEADLINE = LocalDateTime.of(2026, 1, 8, 0, 0); // READY_AT + 72 h
+
+    /** Alice borrows Effective Java, Sam reserves it, Alice returns it now: Sam's reservation is READY. */
+    private Reservation samsReadyReservation() {
+        library.borrow(EJ, "M1");
+        Reservation reservation = library.reserve(EJ, "M2");
+        library.giveBack(copyIdOf(effectiveJava));
+        return reservation;
+    }
+
+    /** Adds a book {@code isbn-<i>} with one copy, borrowed by Paul so that it can be reserved. */
+    private Book extraBookHeldByPaul(int i) {
+        Book book = TestBooks.book("isbn-" + i, "Title " + i, "Author", 2000);
+        library.addBook(book);
+        library.borrow("isbn-" + i, "M3");
+        return book;
     }
 
     // =====================================================================
@@ -975,6 +999,540 @@ class LibraryTest {
 
             assertThrows(UnsupportedOperationException.class, () -> library.search(SearchCriteria.any()).clear());
             assertThrows(UnsupportedOperationException.class, () -> library.getActiveLoans().clear());
+        }
+    }
+
+    // =====================================================================
+    // Reservation queue: READY status, 72 h pickup deadline, expiration
+    // (docs/specs/reservation-file-attente.md)
+    // =====================================================================
+
+    @Nested
+    class PickupDeadline {
+
+        @Test
+        void nowComesFromTheInjectedClockInItsZone() {                              // CA17
+            assertEquals(READY_AT, library.now());
+            clock.advanceHours(5);
+            assertEquals(LocalDateTime.of(2026, 1, 5, 5, 0), library.now());
+            clock.setNow(LocalDateTime.of(2026, 1, 7, 23, 59));
+            assertEquals(LocalDateTime.of(2026, 1, 7, 23, 59), library.now());
+            assertEquals(LocalDate.of(2026, 1, 7), library.today());
+
+            Instant lateEvening = Instant.parse("2026-01-04T23:30:00Z");
+            Library paris = new Library("P", LoanPolicy.standard(), new StandardFineCalculator(), notifier,
+                    Clock.fixed(lateEvening, ZoneId.of("Europe/Paris")));
+            assertEquals(LocalDateTime.of(2026, 1, 5, 0, 30), paris.now());
+        }
+
+        @Test
+        void giveBackMakesTheOldestWaitingReservationReadyAsOfNow() {              // CA5, R6, R10
+            clock.setNow(LocalDateTime.of(2026, 1, 5, 10, 30));
+
+            Reservation reservation = samsReadyReservation();
+
+            assertAll(
+                    () -> assertEquals(ReservationStatus.READY, reservation.getStatus()),
+                    () -> assertEquals(library.now(), reservation.getReadyAt().orElseThrow()),
+                    () -> assertEquals(LocalDateTime.of(2026, 1, 8, 10, 30), reservation.getPickupDeadline().orElseThrow()),
+                    () -> assertEquals(CopyStatus.RESERVED, effectiveJava.getCopies().get(0).getStatus()));
+            verify(notifier).send(same(sam), contains("2026-01-08T10:30"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        @Test
+        void librarianAddingACopyMakesTheWaitingReservationReadyAsOfNow() {        // R5, R6
+            library.borrow(EJ, "M1");
+            Reservation reservation = library.reserve(EJ, "M2");
+            clock.setNow(LocalDateTime.of(2026, 1, 6, 9, 15));
+
+            BookCopy added = librarian.addCopy(effectiveJava);
+
+            assertSame(added, reservation.getFulfilledBy().orElseThrow());
+            assertEquals(LocalDateTime.of(2026, 1, 6, 9, 15), reservation.getReadyAt().orElseThrow());
+            assertEquals(LocalDateTime.of(2026, 1, 9, 9, 15), reservation.getPickupDeadline().orElseThrow());
+        }
+
+        @Test
+        void borrowByTheMemberCollectsTheReadyReservation() {                       // CA6, R7
+            Reservation reservation = samsReadyReservation();
+
+            Loan loan = library.borrow(EJ, "M2");
+
+            assertSame(effectiveJava.getCopies().get(0), loan.getCopy());
+            assertEquals(CopyStatus.BORROWED, loan.getCopy().getStatus());
+            assertEquals(ReservationStatus.COLLECTED, reservation.getStatus());
+            assertEquals(List.of(effectiveJava), sam.getBorrowedBooks());
+        }
+
+        @ParameterizedTest(name = "[{index}] Sam borrows at {0} -> reservation {1}")
+        @CsvSource({
+                "2026-01-07T23:59, COLLECTED",
+                "2026-01-08T00:00, COLLECTED",     // C1: exactly at the deadline
+                "2026-01-08T00:01, EXPIRED"        // C2: one minute after
+        })
+        void collectingIsAllowedUntilTheDeadlineIncluded(LocalDateTime moment, ReservationStatus expected) {  // CA10, C1, C2
+            Reservation reservation = samsReadyReservation();
+            clock.setNow(moment);
+
+            Loan loan = library.borrow(EJ, "M2");
+
+            assertSame(effectiveJava.getCopies().get(0), loan.getCopy());
+            assertSame(sam, loan.getMember());
+            assertEquals(expected, reservation.getStatus());
+            int messages = expected == ReservationStatus.EXPIRED ? 2 : 1;          // + expiration notice (C2)
+            verify(notifier, times(messages)).send(same(sam), contains("Effective Java"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        @ParameterizedTest(name = "[{index}] {0} day(s) later -> {1}")
+        @CsvSource({
+                "2, COLLECTED",
+                "3, COLLECTED",                    // 2026-01-08T00:00 = deadline
+                "4, EXPIRED"
+        })
+        void withWholeDaysOnlyTheThirdDayIsStillInTime(int days, ReservationStatus expected) {  // C19
+            Reservation reservation = samsReadyReservation();
+            clock.advanceDays(days);
+
+            library.borrow(EJ, "M2");
+
+            assertEquals(expected, reservation.getStatus());
+        }
+
+        @Test
+        void expiredCopyGoesToTheNextWaitingMemberAndTheLateMemberCannotBorrowIt() {  // C3, CA12, CA13
+            library.borrow(EJ, "M1");
+            Reservation samsReservation = library.reserve(EJ, "M2");
+            Reservation paulsReservation = library.reserve(EJ, "M3");
+            library.giveBack(copyIdOf(effectiveJava));
+            LocalDateTime detection = PICKUP_DEADLINE.plusMinutes(1);
+            clock.setNow(detection);
+
+            assertThrows(IllegalStateException.class, () -> library.borrow(EJ, "M2"));
+
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            assertAll(
+                    () -> assertEquals(ReservationStatus.EXPIRED, samsReservation.getStatus()),
+                    () -> assertEquals(ReservationStatus.READY, paulsReservation.getStatus()),
+                    () -> assertSame(copy, paulsReservation.getFulfilledBy().orElseThrow()),
+                    () -> assertEquals(detection, paulsReservation.getReadyAt().orElseThrow()),
+                    () -> assertEquals(detection.plusHours(72), paulsReservation.getPickupDeadline().orElseThrow()),
+                    () -> assertEquals(CopyStatus.RESERVED, copy.getStatus()),
+                    () -> assertTrue(sam.getBorrowedBooks().isEmpty()));
+            verify(notifier, times(2)).send(same(sam), contains("Effective Java"));   // ready, then expired
+            verify(notifier, times(1)).send(same(paul), contains("Effective Java"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        @ParameterizedTest(name = "[{index}] expireReservations at {0} -> 0")
+        @ValueSource(strings = {"2026-01-05T00:00", "2026-01-07T23:59", "2026-01-08T00:00"})
+        void nothingExpiresUntilTheDeadlineHasPassed(LocalDateTime moment) {        // C4, CA11
+            Reservation reservation = samsReadyReservation();
+            clearInvocations(notifier);
+            clock.setNow(moment);
+
+            assertEquals(0, library.expireReservations());
+
+            assertEquals(ReservationStatus.READY, reservation.getStatus());
+            assertEquals(CopyStatus.RESERVED, effectiveJava.getCopies().get(0).getStatus());
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void lateDetectionGivesTheNextMemberAFull72HoursFromDetection() {          // C5, CA12, R9 (i)
+            library.borrow(EJ, "M1");
+            library.reserve(EJ, "M2");
+            Reservation paulsReservation = library.reserve(EJ, "M3");
+            library.giveBack(copyIdOf(effectiveJava));
+            clock.setNow(LocalDateTime.of(2026, 1, 10, 0, 0));
+
+            assertEquals(1, library.expireReservations());
+
+            assertEquals(LocalDateTime.of(2026, 1, 10, 0, 0), paulsReservation.getReadyAt().orElseThrow());
+            assertEquals(LocalDateTime.of(2026, 1, 13, 0, 0), paulsReservation.getPickupDeadline().orElseThrow());
+        }
+
+        @Test
+        void expiringTwiceCountsAndNotifiesOnlyOnce() {                             // C6, CA11
+            Reservation reservation = samsReadyReservation();
+            clearInvocations(notifier);
+            clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+
+            assertEquals(1, library.expireReservations());
+            assertEquals(0, library.expireReservations());
+
+            assertEquals(ReservationStatus.EXPIRED, reservation.getStatus());
+            verify(notifier, times(1)).send(same(sam), contains("Effective Java"));
+            verifyNoMoreInteractions(notifier);
+        }
+
+        @Test
+        void withNobodyWaitingTheExpiredCopyBecomesAvailable() {                    // CA12
+            samsReadyReservation();
+            clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+
+            library.expireReservations();
+
+            assertEquals(CopyStatus.AVAILABLE, effectiveJava.getCopies().get(0).getStatus());
+            assertSame(paul, library.borrow(EJ, "M3").getMember());
+        }
+
+        @Test
+        void aStaleReadyReservationStaysReadyUntilSomethingProcessesIt() {          // 0.5: no scheduler
+            Reservation reservation = samsReadyReservation();
+            clock.setNow(PICKUP_DEADLINE.plusDays(10));
+
+            assertEquals(ReservationStatus.READY, reservation.getStatus());
+            assertTrue(reservation.isExpiredAt(library.now()));
+        }
+
+        @ParameterizedTest(name = "[{index}] {0} processes expirations first")
+        @ValueSource(strings = {"borrow", "reserve", "giveBack", "renew"})
+        void facadeOperationsProcessExpirationsFirst(String operation) {            // CA13, R11
+            library.borrow("978-0132350884", "M1");                                 // Alice also holds Clean Code
+            Reservation reservation = samsReadyReservation();
+            clearInvocations(notifier);
+            clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+
+            switch (operation) {
+                case "borrow" -> library.borrow("978-0321336781", "M3");
+                case "reserve" -> library.reserve("978-0132350884", "M3");
+                case "giveBack" -> library.giveBack(copyIdOf(cleanCode));
+                case "renew" -> library.renew(copyIdOf(cleanCode));
+                default -> fail(operation);
+            }
+
+            assertEquals(ReservationStatus.EXPIRED, reservation.getStatus());
+            assertEquals(CopyStatus.AVAILABLE, effectiveJava.getCopies().get(0).getStatus());
+            verify(notifier).send(same(sam), contains("Effective Java"));
+        }
+
+        @ParameterizedTest(name = "[{index}] {0}: IAE without expiring")
+        @ValueSource(strings = {"borrow-isbn", "borrow-member", "reserve-isbn", "reserve-member", "giveBack", "renew"})
+        void invalidArgumentsThrowBeforeAnyExpiration(String operation) {           // CA13, R11
+            Reservation reservation = samsReadyReservation();
+            clearInvocations(notifier);
+            clock.setNow(PICKUP_DEADLINE.plusDays(1));
+
+            assertThrows(IllegalArgumentException.class, () -> {
+                switch (operation) {
+                    case "borrow-isbn" -> library.borrow("000-0000000000", "M3");
+                    case "borrow-member" -> library.borrow(EJ, "M9");
+                    case "reserve-isbn" -> library.reserve("000-0000000000", "M3");
+                    case "reserve-member" -> library.reserve(EJ, "M9");
+                    case "giveBack" -> library.giveBack("no-such-copy");
+                    case "renew" -> library.renew("no-such-copy");
+                    default -> fail(operation);
+                }
+            });
+
+            assertEquals(ReservationStatus.READY, reservation.getStatus());
+            assertEquals(CopyStatus.RESERVED, effectiveJava.getCopies().get(0).getStatus());
+            verifyNoInteractions(notifier);
+        }
+
+        @Test
+        void giveBackServesTheQueueWithTheExpiredCopyBeforeTheReturnedOne() {      // CA13, R11 ordering
+            BookCopy first = effectiveJava.getCopies().get(0);
+            BookCopy second = librarian.addCopy(effectiveJava);
+            library.borrow(EJ, "M1");                                               // first
+            library.borrow(EJ, "M1");                                               // second
+            Reservation samsReservation = library.reserve(EJ, "M2");
+            Reservation paulsReservation = library.reserve(EJ, "M3");
+            library.giveBack(first.getCopyId());                                    // set aside for Sam
+            clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+
+            library.giveBack(second.getCopyId());
+
+            assertEquals(ReservationStatus.EXPIRED, samsReservation.getStatus());
+            assertSame(first, paulsReservation.getFulfilledBy().orElseThrow());
+            assertEquals(CopyStatus.AVAILABLE, second.getStatus());
+        }
+
+        @Test
+        void expiredReservationsAreProcessedInCreationOrder() {                    // R9
+            RecordingNotifier recording = new RecordingNotifier();
+            Library other = new Library("Annexe", LoanPolicy.standard(), new StandardFineCalculator(), recording, clock);
+            Book first = TestBooks.book("isbn-a", "Premier", "Author", 2000);
+            Book second = TestBooks.book("isbn-b", "Second", "Author", 2000);
+            other.addBook(first);
+            other.addBook(second);
+            List.of(alice, sam, paul).forEach(other::registerMember);
+            other.borrow("isbn-a", "M1");
+            other.borrow("isbn-b", "M1");
+            Reservation samsReservation = other.reserve("isbn-a", "M2");
+            Reservation paulsReservation = other.reserve("isbn-b", "M3");
+            other.giveBack("isbn-b-1");                                             // Paul READY first
+            other.giveBack("isbn-a-1");                                             // then Sam
+            recording.sent.clear();
+            clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+
+            assertEquals(2, other.expireReservations());
+
+            assertEquals(ReservationStatus.EXPIRED, samsReservation.getStatus());
+            assertEquals(ReservationStatus.EXPIRED, paulsReservation.getStatus());
+            assertEquals(List.of(sam, paul), recording.sent.stream().map(RecordingNotifier.Sent::member).toList());
+        }
+
+        @Test
+        void expiringAReservationWhoseCopyWasLostLeavesTheCopyLost() {             // C13, CA14
+            library.borrow(EJ, "M1");
+            Reservation samsReservation = library.reserve(EJ, "M2");
+            Reservation paulsReservation = library.reserve(EJ, "M3");
+            library.giveBack(copyIdOf(effectiveJava));
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            copy.markLost();
+            clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+
+            assertEquals(1, library.expireReservations());
+
+            assertEquals(ReservationStatus.EXPIRED, samsReservation.getStatus());
+            assertEquals(CopyStatus.LOST, copy.getStatus());
+            assertEquals(ReservationStatus.WAITING, paulsReservation.getStatus());
+            verify(notifier, never()).send(same(paul), any());
+        }
+
+        @Test
+        void readyReservationWhoseCopyWasLostGivesNoCopy() {                        // R7
+            Reservation reservation = samsReadyReservation();
+            effectiveJava.getCopies().get(0).markLost();
+
+            assertThrows(IllegalStateException.class, () -> library.borrow(EJ, "M2"));
+            assertEquals(ReservationStatus.READY, reservation.getStatus());
+        }
+
+        @Test
+        void copyStillHeldByAnotherReadyReservationIsNotReleased() {               // R9.3, defensive branch
+            library.borrow(EJ, "M1");
+            Reservation samsReservation = library.reserve(EJ, "M2");
+            Reservation paulsReservation = library.reserve(EJ, "M3");
+            library.giveBack(copyIdOf(effectiveJava));                              // READY for Sam until 01-08
+            BookCopy copy = effectiveJava.getCopies().get(0);
+            copy.releaseReservation();                                              // bypasses the facade
+            clock.setNow(LocalDateTime.of(2026, 1, 6, 0, 0));
+            library.copyBecameAvailable(copy);                                      // READY for Paul until 01-09
+            clock.setNow(PICKUP_DEADLINE.plusMinutes(1));
+
+            assertEquals(1, library.expireReservations());
+
+            assertEquals(ReservationStatus.EXPIRED, samsReservation.getStatus());
+            assertEquals(ReservationStatus.READY, paulsReservation.getStatus());
+            assertEquals(CopyStatus.RESERVED, copy.getStatus());
+            assertSame(copy, library.borrow(EJ, "M3").getCopy());
+        }
+    }
+
+    @Nested
+    class ReservationLimit {
+
+        @Test
+        void limitIsThree() {
+            assertEquals(3, Library.MAX_ACTIVE_RESERVATIONS);
+        }
+
+        @ParameterizedTest(name = "[{index}] {0} waiting reservation(s) -> new one accepted={1}")
+        @CsvSource({"0, true", "1, true", "2, true", "3, false"})
+        void limitOfThreeActiveReservations(int existing, boolean accepted) {       // R4, CA8
+            for (int i = 0; i < existing; i++) {
+                extraBookHeldByPaul(i);
+                library.reserve("isbn-" + i, "M2");
+            }
+            extraBookHeldByPaul(existing);
+
+            if (accepted) {
+                assertEquals(ReservationStatus.WAITING, library.reserve("isbn-" + existing, "M2").getStatus());
+            } else {
+                IllegalStateException e = assertThrows(IllegalStateException.class,
+                        () -> library.reserve("isbn-" + existing, "M2"));
+                assertTrue(e.getMessage().contains("limit"), e.getMessage());
+            }
+            assertEquals(accepted ? existing + 1 : existing, library.getReservations().size());
+        }
+
+        @ParameterizedTest(name = "[{index}] {0} READY + {1} WAITING: 4th refused")
+        @CsvSource({"0, 3", "1, 2", "3, 0"})
+        void readyReservationsCountTowardsTheLimit(int ready, int waiting) {        // C7, C8, CA8
+            for (int i = 0; i < 3; i++) {
+                extraBookHeldByPaul(i);
+                library.reserve("isbn-" + i, "M2");
+            }
+            for (int i = 0; i < ready; i++) {
+                library.giveBack("isbn-" + i + "-1");                               // set aside for Sam
+            }
+            extraBookHeldByPaul(3);
+            clearInvocations(notifier);
+
+            assertThrows(IllegalStateException.class, () -> library.reserve("isbn-3", "M2"));
+
+            assertEquals(3, library.getReservations().size());
+            assertEquals(ready, library.getReservations().stream()
+                    .filter(r -> r.getStatus() == ReservationStatus.READY).count());
+            verifyNoInteractions(notifier);
+            assertEquals("R4", library.reserve("isbn-3", "M1").getId());           // no number consumed
+        }
+
+        @Test
+        void collectedCancelledAndExpiredReservationsDoNotCount() {                 // C9, CA9
+            extraBookHeldByPaul(0);
+            Reservation collected = library.reserve("isbn-0", "M2");
+            library.giveBack("isbn-0-1");
+            library.borrow("isbn-0", "M2");
+            extraBookHeldByPaul(1);
+            Reservation cancelled = library.reserve("isbn-1", "M2");
+            cancelled.cancel();
+            extraBookHeldByPaul(2);
+            Reservation expired = library.reserve("isbn-2", "M2");
+            library.giveBack("isbn-2-1");
+            clock.advanceHours(73);
+            assertEquals(1, library.expireReservations());
+            extraBookHeldByPaul(3);
+            extraBookHeldByPaul(4);
+            extraBookHeldByPaul(5);
+            extraBookHeldByPaul(6);
+            library.reserve("isbn-3", "M2");
+            library.reserve("isbn-4", "M2");
+
+            Reservation third = library.reserve("isbn-5", "M2");
+
+            assertEquals(ReservationStatus.COLLECTED, collected.getStatus());
+            assertEquals(ReservationStatus.CANCELLED, cancelled.getStatus());
+            assertEquals(ReservationStatus.EXPIRED, expired.getStatus());
+            assertEquals(ReservationStatus.WAITING, third.getStatus());
+            assertThrows(IllegalStateException.class, () -> library.reserve("isbn-6", "M2"));
+        }
+
+        @Test
+        void cancellingFreesASlot() {                                               // C10, CA9
+            List<Reservation> three = new java.util.ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                extraBookHeldByPaul(i);
+            }
+            for (int i = 0; i < 3; i++) {
+                three.add(library.reserve("isbn-" + i, "M2"));
+            }
+            assertThrows(IllegalStateException.class, () -> library.reserve("isbn-3", "M2"));
+
+            three.get(1).cancel();
+
+            assertEquals(ReservationStatus.WAITING, library.reserve("isbn-3", "M2").getStatus());
+        }
+
+        @ParameterizedTest(name = "[{index}] reserve at {0} -> accepted={1}")
+        @CsvSource({
+                "2026-01-08T00:00, false",         // READY still counts at the deadline
+                "2026-01-08T00:01, true"           // C11: expires at the start of reserve
+        })
+        void reservationExpiringAtTheStartOfReserveFreesASlot(LocalDateTime moment, boolean accepted) {  // C11, CA13
+            extraBookHeldByPaul(0);
+            Reservation ready = library.reserve("isbn-0", "M2");
+            library.giveBack("isbn-0-1");                                           // READY until 01-08T00:00
+            for (int i = 1; i <= 3; i++) {
+                extraBookHeldByPaul(i);
+            }
+            library.reserve("isbn-1", "M2");
+            library.reserve("isbn-2", "M2");
+            clock.setNow(moment);
+
+            if (accepted) {
+                assertEquals(ReservationStatus.WAITING, library.reserve("isbn-3", "M2").getStatus());
+                assertEquals(ReservationStatus.EXPIRED, ready.getStatus());
+            } else {
+                assertThrows(IllegalStateException.class, () -> library.reserve("isbn-3", "M2"));
+                assertEquals(ReservationStatus.READY, ready.getStatus());
+            }
+        }
+
+        @Test
+        void existingRefusalsAreCheckedBeforeTheLimit() {                           // R4: limit after R3
+            for (int i = 0; i < 3; i++) {
+                extraBookHeldByPaul(i);
+                library.reserve("isbn-" + i, "M2");
+            }
+            library.borrow("978-0132350884", "M2");                                 // Sam holds Clean Code
+
+            assertTrue(assertThrows(IllegalStateException.class, () -> library.reserve(EJ, "M2"))
+                    .getMessage().contains("borrow"));
+            assertTrue(assertThrows(IllegalStateException.class, () -> library.reserve("isbn-0", "M2"))
+                    .getMessage().contains("already reserved"));
+            assertTrue(assertThrows(IllegalStateException.class, () -> library.reserve("978-0132350884", "M2"))
+                    .getMessage().contains("holds"));
+        }
+
+        @ParameterizedTest(name = "[{index}] {0}: same limit of 3")
+        @EnumSource(MembershipType.class)
+        void theLimitIsTheSameForEveryMembershipType(MembershipType type) {        // 0.3
+            Member member = TestMembers.create(type);
+            library.registerMember(member);
+            for (int i = 0; i < 4; i++) {
+                extraBookHeldByPaul(i);
+            }
+            for (int i = 0; i < 3; i++) {
+                library.reserve("isbn-" + i, member.getId());
+            }
+
+            assertThrows(IllegalStateException.class, () -> library.reserve("isbn-3", member.getId()));
+        }
+    }
+
+    @Nested
+    class ReservationQueueRegressions {
+
+        @Test
+        void collectedReservationGivesNoRightToTheCopySetAsideForSomeoneElse() {   // C12, CA7 (bug 0.6)
+            Reservation samsReservation = samsReadyReservation();
+            library.borrow(EJ, "M2");                                               // Sam collects
+            Reservation paulsReservation = library.reserve(EJ, "M3");
+            library.giveBack(copyIdOf(effectiveJava));                              // set aside for Paul
+            BookCopy copy = effectiveJava.getCopies().get(0);
+
+            assertThrows(IllegalStateException.class, () -> library.borrow(EJ, "M2"));
+
+            assertEquals(ReservationStatus.COLLECTED, samsReservation.getStatus());
+            assertEquals(CopyStatus.RESERVED, copy.getStatus());
+            assertEquals(ReservationStatus.READY, paulsReservation.getStatus());
+            assertSame(copy, paulsReservation.getFulfilledBy().orElseThrow());
+
+            Reservation again = library.reserve(EJ, "M2");
+
+            assertEquals(ReservationStatus.WAITING, again.getStatus());
+            assertSame(copy, library.borrow(EJ, "M3").getCopy());
+        }
+
+        @Test
+        void bookWhoseCopiesAreAllLostCanBeReserved() {                             // C14, CA16
+            effectiveJava.getCopies().get(0).markLost();
+
+            assertEquals(ReservationStatus.WAITING, library.reserve(EJ, "M2").getStatus());
+        }
+
+        @Test
+        void readyReservationDoesNotBlockRenewal() {                                // C16, CA15, R12
+            BookCopy second = librarian.addCopy(effectiveJava);
+            Loan alicesLoan = library.borrow(EJ, "M1");
+            library.borrow(EJ, "M3");
+            Reservation reservation = library.reserve(EJ, "M2");
+            library.giveBack(second.getCopyId());                                   // READY for Sam
+
+            library.renew(alicesLoan.getCopy().getCopyId());
+
+            assertEquals(ReservationStatus.READY, reservation.getStatus());
+            assertEquals(DUE.plusDays(14), alicesLoan.getDueDate());
+        }
+
+        @Test
+        void waitingReservationStillBlocksRenewalNextToAReadyOne() {               // CA15
+            Member zoe = new RegularMember("M4", "Zoé", "zoe@example.com");
+            library.registerMember(zoe);
+            BookCopy second = librarian.addCopy(effectiveJava);
+            Loan alicesLoan = library.borrow(EJ, "M1");
+            library.borrow(EJ, "M3");
+            library.reserve(EJ, "M2");
+            library.reserve(EJ, "M4");
+            library.giveBack(second.getCopyId());                                   // Sam READY, Zoé WAITING
+
+            assertThrows(IllegalStateException.class, () -> library.renew(alicesLoan.getCopy().getCopyId()));
+            assertEquals(0, alicesLoan.getRenewals());
         }
     }
 }
